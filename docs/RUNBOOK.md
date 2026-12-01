@@ -53,7 +53,7 @@ curl -s localhost:8000/readyz | jq
 # {"ready": false, "missing_credentials": ["supabase_url", "supabase_service_key", ...]}
 ```
 
-## 2. Supabase — `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` (+ `SUPABASE_ANON_KEY`, `SUPABASE_JWT_SECRET`)
+## 2. Supabase — `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` (+ `SUPABASE_ANON_KEY`, auth)
 
 **Where to get it**
 
@@ -63,12 +63,19 @@ curl -s localhost:8000/readyz | jq
    - `SUPABASE_URL` = Project URL (`https://<ref>.supabase.co`)
    - `SUPABASE_ANON_KEY` = `anon` / publishable key — **this one ships in the mobile bundle**
    - `SUPABASE_SERVICE_KEY` = `service_role` key — **server only, bypasses RLS, treat as a root password**
-   - `SUPABASE_JWT_SECRET` = Project settings → API → JWT Settings → JWT Secret (used to verify
-     bearer tokens locally without a round trip)
-3. Project settings → **Auth → Providers**: enable Email (magic link) and Apple + Google. Apple
+3. **Auth (E5-T5)** — `apps/api/auth.py` verifies bearer tokens two ways; configure one or both:
+   - `SUPABASE_JWKS_URL` = `<SUPABASE_URL>/auth/v1/.well-known/jwks.json`. Supabase's current
+     projects issue **ES256** tokens, verified against this document (cached for 5 min). This is
+     the path to use on a new project.
+   - `SUPABASE_JWT_SECRET` = Project settings → API → JWT Settings → JWT Secret. The legacy
+     **HS256** flow, verified locally with no round trip. Still supported; `alg` in the token
+     picks the verifier, so both can be set at once.
+   A token whose `alg` has no configured key source is a 401, and `alg: none` is a 501 — an
+   unverifiable algorithm never falls through to "accept".
+4. Project settings → **Auth → Providers**: enable Email (magic link) and Apple + Google. Apple
    needs an Apple Developer account (Services ID + key) — that is a multi-day lead time, start it
    the week E6-T1 starts, not the day before demo.
-4. Storage → create a private bucket named `items`. Signed URLs only; no public bucket.
+5. Storage → create a private bucket named `items`. Signed URLs only; no public bucket.
 
 **Local alternative** (preferred for tests, so CI never touches a real project):
 
@@ -179,7 +186,7 @@ quoted from a local measured report, not invented, and `$/item` remains `UNMEASU
 |---|---|---|
 | `SUPABASE_URL` | E5-T1…T5, E6-T1, E8-T3, all curl acceptance | yes — `supabase start` |
 | `SUPABASE_SERVICE_KEY` | E5-T2/T4/T5, E8-T2 | yes — local Supabase prints one |
-| `SUPABASE_JWT_SECRET` | E5-T5 auth tests | yes — local Supabase |
+| `SUPABASE_JWKS_URL` / `SUPABASE_JWT_SECRET` | E5-T5 auth (one or both; JWKS is the current ES256 flow, the secret the legacy HS256 flow) | yes — local Supabase |
 | `SUPABASE_ANON_KEY` | E6-T1 mobile sign-in | yes — local Supabase |
 | `STRIPE_SECRET` | E8-T1, E7-T5 | partly — E8-T3 does not need it |
 | `STRIPE_WEBHOOK_SECRET` | E8-T2 | yes — `stripe listen` |

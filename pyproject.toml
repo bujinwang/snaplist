@@ -11,6 +11,10 @@ dependencies = [
   "pillow>=10.3,<12",
   "numpy>=1.26,<3",
   "onnxruntime>=1.20,<2",
+  # E5-T5: ES256/RS256 verification of Supabase's JWKS tokens. The standard library has
+  # HMAC but no ECDSA/RSA verify, and hand-rolling P-256 in Python would be a security
+  # defect, not a saving. Already in the lock as a transitive of the `gen` group.
+  "cryptography>=42,<51",
 ]
 
 # PEP 735 dependency groups. `dev` is installed by a plain `uv sync`; `sdxl` is NOT.

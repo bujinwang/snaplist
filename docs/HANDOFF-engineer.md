@@ -2259,3 +2259,53 @@ events, whole frozen-dataclass equality before/after a real hard delete),
 pre-fix / pre-0003 file-database tests. Three mutations were run against a `/tmp` copy to
 prove these tests actually go red: re-adding the bad FK, deleting `pragma foreign_keys = on`,
 and relaxing the forward CHECK. Residuals from the fix are folded into §9.6 items 2 and 4.
+
+---
+
+## 21. Addendum — E5-T5 completion: asymmetric JWTs and the ADR-003 merge (2026-12-01)
+
+This addendum **closes the two gaps §2.2 recorded** (ES256/RS256 returned 501; no merge path
+existed). The historical text in §2.2 is left as written — it describes the build before this
+change — and this section is the current state.
+
+**Auth — asymmetric verification (`apps/api/auth.py`).** `verify_jwt` now accepts `HS256`
+(unchanged), `ES256` and `RS256`. The token's `alg` selects the verifier among **configured**
+key sources only:
+
+- `SUPABASE_JWKS_URL` (new setting) → `ES256`/`RS256` verified against the fetched JWKS,
+  cached for 5 minutes (`JwksCache`). `kid` selects the key; a missing/unknown `kid` is a 401.
+- `SUPABASE_JWT_SECRET` → `HS256`, as before.
+- **Algorithm confusion is refused, not guessed**: an `HS256` token against a JWKS-only
+  deployment is a 401 (no secret), and an `ES256` token against an HS256-only deployment is a
+  401 (no JWKS). `alg: none` and unknown algorithms stay 501.
+- A JWKS fetch failure is a 503, never "accept without verifying". The document is fetched only
+  when the token is actually asymmetric, so HS256/local-dev deployments make no outbound call.
+
+`cryptography` is now a **base** dependency (it was already a transitive of the optional `gen`
+group; the resolved version is unchanged). The import is lazy, inside the asymmetric branch.
+
+**Merge — `POST /v1/account/merge` (`apps/api/routers/account.py`).** ADR-003 §4's explicit,
+logged merge, now real:
+
+- The target identity is proven by a **second bearer token** in `X-SnapList-Merge-Into`
+  (`resolve_merge_target`), not a body field — an anonymous caller cannot merge into, or probe
+  for, an account it cannot authenticate as. Self-merge is a 400.
+- Moves `user_id` on `items`, `assets`, `jobs`, `usage_events`, `idempotency_keys`;
+  `profiles.merged_into` records the merge. Free-tier consumption moves with the rows and is
+  **not** credited back.
+- `events.subject` is **not** rewritten (ADR-008 append-only history; the `anon_` prefix is a
+  fact about when the row was emitted — reports join on the uuid suffix).
+- Idempotent and authoritative: a replay returns the recorded target and `items_moved: 0`, and
+  cannot redirect rows to a different account.
+
+Both backends implement it (`SqliteRepository`, `PostgresRepository`), proven by the
+parametrized suite. The **in-place conversion** path (ADR-003 §3, `updateUser`) still needs no
+API call and no row movement — it is the common case; the merge is only the reinstall-into-an-
+existing-account path.
+
+**Verified (this change):** `ruff check apps/api` clean; API suite **444 passed / 1 skipped**
+(SQLite) and **676 passed / 4 skipped** with `SNAPLIST_TEST_PG` set (both backends), including
+18 new tests. Mutations proven red before restore: skipping asymmetric verification (3 tests
+red), accepting `HS256` with no secret (1 red), omitting `items` from the merge loop (1 red),
+omitting the `merged_into` record (2 red — the first idempotency test could not tell "recorded"
+from "rows already moved", so a second test was added to close that gap).

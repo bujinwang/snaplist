@@ -8,6 +8,9 @@ Scope of this build (see docs/HANDOFF-engineer.md for the honest list):
   cross-user isolation and quota behaviour
 * `POST /v1/events` — real: the analytics funnel ingest (`apps/api/routers/events.py`),
   idempotent on the client-generated `event_id`. There is no read side on purpose.
+* `POST /v1/account/merge` — real: an anonymous caller (ADR-003) with a verified
+  `merge-into` token re-points its rows into that account and records the merge. There is no
+  silent path: the target identity must be proven by a token, not declared in a body.
 * `/v1/checkout`, `/v1/webhooks/stripe`, `/v1/items/{id}/rerender`, `/v1/items/{id}/on-model`
   — **501**, because they need Stripe / a worker / FASHN. No fake success anywhere.
 
@@ -26,6 +29,7 @@ from apps.api import errors
 from apps.api.auth import AUTH_MODE_HEADER, resolve_auth_mode
 from apps.api.ratelimit import EventRateLimiter
 from apps.api.repository import Repository, build_repository
+from apps.api.routers import account as account_router
 from apps.api.routers import billing as billing_router
 from apps.api.routers import events as events_router
 from apps.api.routers import exports as exports_router
@@ -120,6 +124,7 @@ def create_app(
         }
 
     app.include_router(items_router.router)
+    app.include_router(account_router.router)
     app.include_router(uploads_router.router)
     app.include_router(jobs_router.router)
     app.include_router(exports_router.router)

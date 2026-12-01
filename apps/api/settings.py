@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_service_key: str = ""
     supabase_jwt_secret: str = ""
+    # Supabase's current (asymmetric) JWT flow publishes a JWKS document at
+    # `<SUPABASE_URL>/auth/v1/.well-known/jwks.json`. When this is set, ES256/RS256 tokens
+    # are verified against it; `supabase_jwt_secret` remains for the legacy HS256 flow and
+    # both may be configured at once (the token's `alg` picks the verifier).
+    supabase_jwks_url: str = ""
 
     # Object storage (E5-T4). `storage_backend` is "auto" unless an operator forces a backend:
     # auto = Supabase when both Supabase values exist, else the local filesystem, which is what
@@ -83,6 +88,10 @@ class Settings(BaseSettings):
             "modal_token_id",
             "modal_token_secret",
         )
+        # Auth is "configured" if either JWT source exists; report both names so an operator
+        # can see exactly which one is absent rather than a misleading single flag.
+        if not self.supabase_jwks_url and not self.supabase_jwt_secret:
+            keys = (*keys, "supabase_jwks_url", "supabase_jwt_secret")
         return [k for k in keys if not getattr(self, k)]
 
 

@@ -3,12 +3,15 @@
 The tests are written so the *claims* in `apps/api/auth.py` are checkable:
 
 * local dev: a self-declared uuid, refused in production
-* JWT: a real HS256 signature check — a tampered token, an expired token and `alg: none` are all
-  rejected, which is the part that matters
+* JWT (HS256): a real signature check — a tampered token, an expired token and `alg: none` are
+  all rejected, which is the part that matters
+* JWT (ES256 / RS256 via JWKS): Supabase's current flow — real ECDSA/RSA signatures verified
+  against a JWKS document, plus the algorithm-confusion guard (an HS256 token against a
+  JWKS-only deployment, or an ES256 token with no JWKS, is a 401, never an accept)
 * unconfigured in production: 503, not an open door
 
-The tokens here are generated with `hmac` exactly like a Supabase project would sign them, so this
-proves the verification code, not a mock of it.
+The tokens here are generated with `hmac` / `cryptography` exactly like a Supabase project would
+sign them, so this proves the verification code, not a mock of it.
 """
 
 from __future__ import annotations
@@ -169,6 +172,193 @@ def test_production_without_a_secret_is_503() -> None:
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "internal"
         # The refusal names the missing configuration, and nothing else.
-        assert "SUPABASE_JWT_SECRET" in response.json()["error"]["message"]
+        assert "SUPABASE_JWKS_URL" in response.json()["error"]["message"]
     finally:
+        repository.close()
+
+
+# ---------------------------------------------------------------------------------------
+# Asymmetric (ES256 / RS256 via JWKS) — Supabase's current flow
+# ---------------------------------------------------------------------------------------
+def _b64u(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64u_int(value: int) -> str:
+    length = max((value.bit_length() + 7) // 8, 1)
+    return _b64u(value.to_bytes(length, "big"))
+
+
+def _es256_keypair() -> tuple[object, dict[str, object]]:
+    """A P-256 key and the JWK that publishes it (as Supabase's JWKS would)."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    numbers = key.public_key().public_numbers()
+    jwk = {
+        "kty": "EC",
+        "crv": "P-256",
+        "kid": "test-kid",
+        "use": "sig",
+        "alg": "ES256",
+        "x": _b64u_int(numbers.x),
+        "y": _b64u_int(numbers.y),
+    }
+    return key, jwk
+
+
+def _es256_token(key, *, subject: str = str(USER), expires_in: int = 3600, kid: str = "test-kid",
+                 tamper: bool = False) -> str:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    header = _b64u(json.dumps({"alg": "ES256", "typ": "JWT", "kid": kid}).encode())
+    payload = _b64u(
+        json.dumps(
+            {
+                "sub": subject,
+                "role": "authenticated",
+                "iat": int(time.time()) - 10,
+                "exp": int(time.time()) + expires_in,
+            }
+        ).encode()
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+    der = key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    if tamper:
+        signature = bytes(byte ^ 0xFF for byte in signature)
+    return f"{header}.{payload}.{_b64u(signature)}"
+
+
+def test_es256_token_verifies_against_jwks() -> None:
+    from apps.api.auth import verify_jwt
+
+    key, jwk = _es256_keypair()
+    claims = verify_jwt(_es256_token(key), jwks={"keys": [jwk]})
+    assert claims["sub"] == str(USER)
+
+
+def test_es256_tampered_signature_is_rejected() -> None:
+    from apps.api import errors
+    from apps.api.auth import verify_jwt
+
+    key, jwk = _es256_keypair()
+    with pytest.raises(errors.ApiError) as excinfo:
+        verify_jwt(_es256_token(key, tamper=True), jwks={"keys": [jwk]})
+    assert excinfo.value.status_code == 401
+
+
+def test_es256_signed_by_a_different_key_is_rejected() -> None:
+    from apps.api import errors
+    from apps.api.auth import verify_jwt
+
+    signing_key, _ = _es256_keypair()
+    _, published_jwk = _es256_keypair()
+    with pytest.raises(errors.ApiError) as excinfo:
+        verify_jwt(_es256_token(signing_key), jwks={"keys": [published_jwk]})
+    assert excinfo.value.status_code == 401
+
+
+def test_es256_unknown_kid_is_rejected() -> None:
+    from apps.api import errors
+    from apps.api.auth import verify_jwt
+
+    key, jwk = _es256_keypair()
+    with pytest.raises(errors.ApiError) as excinfo:
+        verify_jwt(_es256_token(key, kid="some-other-kid"), jwks={"keys": [jwk]})
+    assert excinfo.value.status_code == 401
+    assert "kid" in excinfo.value.message.lower()
+
+
+def test_rs256_token_verifies_against_jwks() -> None:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    from apps.api.auth import verify_jwt
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    numbers = key.public_key().public_numbers()
+    jwk = {
+        "kty": "RSA",
+        "kid": "rsa-kid",
+        "use": "sig",
+        "alg": "RS256",
+        "n": _b64u_int(numbers.n),
+        "e": _b64u_int(numbers.e),
+    }
+    header = _b64u(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "rsa-kid"}).encode())
+    payload = _b64u(json.dumps({"sub": str(USER), "exp": int(time.time()) + 3600}).encode())
+    signature = key.sign(
+        f"{header}.{payload}".encode("ascii"), padding.PKCS1v15(), hashes.SHA256()
+    )
+    token = f"{header}.{payload}.{_b64u(signature)}"
+    assert verify_jwt(token, jwks={"keys": [jwk]})["sub"] == str(USER)
+
+
+def test_es256_without_a_jwks_is_401_not_accepted() -> None:
+    """An ES256 token with no JWKS configured is a supported alg we have no key for → 401."""
+    from apps.api import errors
+    from apps.api.auth import verify_jwt
+
+    key, _ = _es256_keypair()
+    with pytest.raises(errors.ApiError) as excinfo:
+        verify_jwt(_es256_token(key), hs256_secret=SECRET)  # HS256 secret present, no JWKS
+    assert excinfo.value.status_code == 401
+
+
+def test_hs256_without_a_secret_is_401_not_accepted() -> None:
+    """Algorithm confusion guard: an HS256 token against a JWKS-only deployment is refused."""
+    from apps.api import errors
+    from apps.api.auth import verify_jwt
+
+    key, jwk = _es256_keypair()
+    with pytest.raises(errors.ApiError) as excinfo:
+        verify_jwt(make_token(), jwks={"keys": [jwk]})  # no hs256_secret
+    assert excinfo.value.status_code == 401
+
+
+def test_jwks_url_mode_verifies_es256_end_to_end() -> None:
+    """A JWKS-configured app accepts an ES256 token, using an injected document (no network)."""
+    from apps.api import auth as auth_module
+
+    key, jwk = _es256_keypair()
+    original = auth_module._DEFAULT_JWKS_CACHE
+    auth_module._DEFAULT_JWKS_CACHE = auth_module.JwksCache(
+        fetcher=lambda _url: {"keys": [jwk]}
+    )
+    settings = Settings(env="staging", supabase_jwks_url="https://example.test/jwks.json")
+    repository = SqliteRepository(":memory:")
+    try:
+        app = create_app(repository=repository, settings=settings)
+        client = TestClient(app)
+        response = client.get(
+            "/v1/usage", headers={"authorization": f"Bearer {_es256_token(key)}"}
+        )
+        assert response.status_code == 200, response.text
+        assert response.headers["x-snaplist-auth-mode"] == "supabase_jwt"
+    finally:
+        auth_module._DEFAULT_JWKS_CACHE = original
+        repository.close()
+
+
+def test_readyz_reports_jwks_mode_without_calling_it_unverified() -> None:
+    from apps.api import auth as auth_module
+
+    key, jwk = _es256_keypair()
+    original = auth_module._DEFAULT_JWKS_CACHE
+    auth_module._DEFAULT_JWKS_CACHE = auth_module.JwksCache(
+        fetcher=lambda _url: {"keys": [jwk]}
+    )
+    settings = Settings(env="staging", supabase_jwks_url="https://example.test/jwks.json")
+    repository = SqliteRepository(":memory:")
+    try:
+        app = create_app(repository=repository, settings=settings)
+        body = TestClient(app).get("/readyz").json()
+        assert body["auth_mode"] == "supabase_jwt"
+        assert body["unverified_identity"] is False
+    finally:
+        auth_module._DEFAULT_JWKS_CACHE = original
         repository.close()
