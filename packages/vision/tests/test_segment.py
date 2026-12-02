@@ -315,7 +315,6 @@ def test_verify_weights_accepts_the_pinned_digest(
     ("backend", "expected"),
     [
         (SegmentBackend.SAM2_HOSTED, "MODAL_TOKEN_ID"),
-        (SegmentBackend.BIREFNET, "no BiRefNet implementation"),
         (SegmentBackend.UNMEASURED, "not a runnable backend"),
     ],
 )
@@ -326,18 +325,22 @@ def test_backends_this_build_cannot_run_say_what_is_missing(
         segment(photo(), backend)
 
 
-def test_birefnet_refusal_does_not_blame_a_missing_torch() -> None:
+def test_birefnet_without_weights_refuses_with_a_fact_and_points_at_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The reason must be a fact the code can be asked about, not a sentence that expires.
 
     Until E2-T2 round 2 the refusal said *"birefnet backend needs torch, which is not
     installed"*. That was true, then torch was installed for the SDXL work and the sentence
-    became a lie — which in turn misled `runtime.probe()`. `"not installed" not in message` is
-    the assertion that reddens if anyone reintroduces an environment claim as a reason.
+    became a lie — which in turn misled `runtime.probe()`. This test forces the one condition
+    CI actually has (no weights) and asserts the refusal names it, never the environment.
     """
     from packages.vision.segment import birefnet_available
 
+    monkeypatch.setenv(segment_module.WEIGHTS_DIR_ENV, str(tmp_path / "empty"))
     runnable, why_not = birefnet_available()
-    assert runnable is False, "if BiRefNet ever lands, this test and the policy must both change"
+    assert runnable is False
+    assert "BiRefNet weights are not on disk" in why_not
     assert "not installed" not in why_not.lower()
     with pytest.raises(SegmentBackendUnavailable) as excinfo:
         segment(photo(), SegmentBackend.BIREFNET)

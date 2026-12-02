@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import socket
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -104,17 +105,25 @@ def test_hosted_credentials_select_sam2_hosted_even_on_cpu(
 def test_accelerated_local_device_selects_birefnet_when_it_can_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Rule 3 keeps its intent: acceleration wins *when the backend exists*."""
+    """Rule 3 keeps its intent: the accelerator gates selection *when the backend exists*.
+
+    `device` is `"cpu"` because the implemented BiRefNet runs on onnxruntime's CPU execution
+    provider; reporting `"mps"` for a CPU-bound session would be the same lie the fallback
+    note exists to prevent. The detected accelerator is still stated in `notes`.
+    """
     _force_torch(monkeypatch, present=True, device="mps")
     _force_birefnet(monkeypatch, runnable=True)
     info = probe()
-    assert info.device == "mps"
+    assert info.device == "cpu"
     assert info.backend is SegmentBackend.BIREFNET
     assert "runnable" in info.reason
+    joined = " ".join(info.notes)
+    assert "mps is the policy gate" in joined
+    assert "CPU execution provider" in joined
 
 
 def test_probe_asks_segment_py_instead_of_keeping_its_own_answer(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Real delegation: `_birefnet_available` must forward to `segment.birefnet_available()`.
 
@@ -125,15 +134,31 @@ def test_probe_asks_segment_py_instead_of_keeping_its_own_answer(
     (193 passed, 0 failed), even though `probe()` then returns `mps birefnet`, i.e. the original
     bug reproducing line for line.
 
-    So this test fakes only the *accelerator* and lets the real delegation run. It can only
-    pass while `segment.birefnet_available()` says BiRefNet is not runnable — which is the
-    point: implementing BiRefNet means changing this test and the policy together.
+    This fakes only the *accelerator* and lets the real delegation run, against an empty
+    weights directory so the assertion holds on a workstation that has the artifact and in CI
+    that does not. The positive direction (segment.py says runnable ⇒ probe selects BiRefNet)
+    is the next test.
     """
+    monkeypatch.setenv("SNAPLIST_MODEL_DIR", str(tmp_path / "no-models"))
     _force_torch(monkeypatch, present=True, device="mps")  # deliberately no _force_birefnet
     info = probe()
     assert info.backend is SegmentBackend.U2NET
     assert info.device == "cpu"
     assert any("BiRefNet cannot run" in note for note in info.notes), info.notes
+    assert "BiRefNet weights are not on disk" in " ".join(info.notes)
+
+
+def test_probe_selects_birefnet_when_segment_py_reports_it_runnable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other side of the delegation, without needing ~1 GB of weights in CI."""
+    import packages.vision.segment as segment_module
+
+    monkeypatch.setattr(segment_module, "birefnet_available", lambda: (True, ""))
+    _force_torch(monkeypatch, present=True, device="mps")
+    info = probe()
+    assert info.backend is SegmentBackend.BIREFNET
+    assert info.device == "cpu"
 
 
 def test_acceleration_without_a_runnable_birefnet_falls_back_and_says_why(
