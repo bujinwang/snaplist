@@ -224,6 +224,14 @@ tier. A self-declared string is not evidence; a red-overlay visual check is not 
 The 20 existing machine-made masks are **not** grandfathered by this clarification: they must
 be re-made under the new rules, so U1 remains UNMET and E1-T4/E2 stay blocked.
 
+> **Superseded 2026-11-12 (original text above left as written).** The masks were re-made and
+> point-reviewed, and the edit-distance threshold was decided (PRs #15/#16/#17): the register
+> is **20/20 reviewed** with the threshold **SET**, so **U1 is MET** and E1-T4's hand-mask gate
+> is closed in the relaxed-DoD sense. The live `python -m evals.run --suite vision` report says
+> so. What this does **not** change: `validate_point_reviews` exit 0 still means only "register
+> structurally valid", and ADR-010 still does not pre-adjudicate the IoU semantics — that is a
+> separate follow-up. See `docs/HANDOFF-vision.md`'s dated ADR-010 status note.
+
 **E0-T2 acceptance**
 ```bash
 python -m evals.run --suite vision --fail-under-threshold   # exit 1 today, by design

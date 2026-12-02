@@ -1,12 +1,20 @@
 # evals/golden-review — ADR-010 point-review register
 
-**This directory does NOT unblock U1, E1-T4 or E2.** All 20 slots are `pending`,
-`0/20` are point-reviewed, and the edit-distance threshold is `UNSET`. Bert's ruling 1 says
+> **STATUS UPDATE 2026-11-12.** The paragraph below is the 2026-11-08 record from the ticket
+> that created this directory. Since then the 20 masks were re-made and point-reviewed and the
+> edit-distance threshold was decided (PRs #15/#16/#17): the register is now **20/20
+> reviewed**, the threshold is **SET**, and **U1 is MET**. What is unchanged: `gates_report` is
+> still a non-blocking report step (that is **U2/U3**, not U1), and `validate_point_reviews`
+> exit 0 still means only "the register is structurally valid".
+
+**[2026-11-08 record, kept verbatim — see the status update above for the current state.]**
+This directory does NOT unblock U1, E1-T4 or E2. All 20 slots were `pending`,
+`0/20` point-reviewed, and the edit-distance threshold was `UNSET`. Bert's ruling 1 says
 the 20 existing masks are **not grandfathered**: they must be re-made under the new rules and
-the review must be evidenced here. This ticket does not re-make them, does not touch
+the review must be evidenced here. This ticket did not re-make them, did not touch
 `evals/golden/photos/**`, `masks/**`, `masks_draft/**` or any value in `manifest.json`.
-So `U1` remains **UNMET**, the E1-T4 hand-mask gate stays open, E2 must not start, and CI's
-`gates_report` remains a non-blocking report step.
+So at that time `U1` remained **UNMET**, the E1-T4 hand-mask gate stayed open, E2 could not
+start, and CI's `gates_report` remained a non-blocking report step.
 
 Everything in this directory is **text and is committed**. The photos and masks are not:
 the repo is public and those files are all-rights-reserved. A clean clone therefore has this
@@ -27,12 +35,13 @@ A source string alone never certifies a review. In particular
 `ai-assisted:sam2+point-reviewed` with an empty register is still **not** evidence — it is
 also matched by the baseline guard's `ai-assisted:` marker so `--update-baseline` refuses it.
 
-The threshold is deliberately `UNSET` (`edit_distance_threshold.*` are all `null`). Bert's
-ruling 2 requires the measured distribution from the 20 re-made masks before a number can be
-chosen; writing one now would be inventing data. While it is `UNSET`, `u1_met` is **False even
-if all 20 records are marked `reviewed`**. `python -m evals.tools.validate_point_reviews`
-returning `0` means only "the register is structurally valid" — the last step of U1 is a
-**human sign-off**, not an exit code.
+The threshold was deliberately `UNSET` while the register was pending, because Bert's ruling 2
+requires the measured distribution from the 20 re-made masks before a number can be chosen.
+**As of 2026-11-12 it is `SET`** (`min_changed_pixels=0`, `max_changed_pixels=75000`,
+`max_changed_ratio=0.10`), derived from that distribution. The rule it encodes still holds:
+while a threshold is `UNSET`, `u1_met` is **False even if all 20 records are marked
+`reviewed`**. `python -m evals.tools.validate_point_reviews` returning `0` means only "the
+register is structurally valid" — the last step of U1 is a **human sign-off**, not an exit code.
 
 ## Schema (schema_version 1)
 
@@ -113,9 +122,9 @@ explicit: CI can mechanically judge register completeness, but it cannot indepen
 that the committable `expected_ids` index matches the local manifest. That reconciliation is
 the local `--cross-check-manifest` plus PR human review.
 
-Exit codes: `0` structurally valid (and prints `U1 UNMET` in the current state),
-`1` broken/conflicting register or a failed reconciliation, `2` register missing or invalid
-JSON.
+Exit codes: `0` structurally valid (the `U1 MET` / `U1 UNMET` verdict it prints is derived
+from the present-tense register state — currently **U1 MET**), `1` broken/conflicting register
+or a failed reconciliation, `2` register missing or invalid JSON.
 
 ## SOP for a future ticket that owns the 20 masks
 
@@ -158,9 +167,10 @@ python -m evals.tools.mask_review_kit record --id top-01 \
 statement that they reviewed that mask point by point; `reviewer`, `review_id` and
 `points_reviewed` are required arguments the tool never infers. Without `--attest` the record
 stays `pending` and the tool writes nothing. It never sets the edit-distance threshold, never
-sets `u1_met`, never produces an IoU number, and never changes `manifest.json`. While the
-threshold is `UNSET`, 20 `reviewed` rows still leave U1 UNMET by construction — the last step
-of U1 is a **human sign-off**, not an exit code. `--proposal-source` is a required human
+sets `u1_met`, never produces an IoU number, and never changes `manifest.json`. The rule that
+a `reviewed` row alone does not close U1 is deliberate: while the threshold is `UNSET`, 20
+`reviewed` rows still leave U1 UNMET by construction — the last step of U1 is a **human
+sign-off**, not an exit code. `--proposal-source` is a required human
 declaration of the proposal's actual provenance; the tool refuses machine-tier proposals
 (`algorithmic:floodfill-border`, historical `ai:*`) rather than relabelling them as
 `ai-assisted:<slug>+point-reviewed` (ADR-010 N2).

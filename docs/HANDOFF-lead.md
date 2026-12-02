@@ -243,6 +243,11 @@ parallel.
    `evals/golden-review/point_review_register.json`. That register is `0/20` reviewed with the
    edit-distance threshold `UNSET`, so U1 is UNMET, E1-T4's hand-mask gate stays open and E2
    still must not start.
+
+   *Superseded 2026-11-12 (the sentence above is the 2026-11-08 record):* the masks were re-made
+   and point-reviewed with the threshold decided (PRs #15/#16/#17), so the register is **20/20
+   reviewed**, the threshold is **SET**, and **U1 is MET** — E1-T4's hand-mask gate is closed in
+   the relaxed-DoD sense. ADR-010 still does not pre-adjudicate the IoU semantics.
 3. **backend** — `apps/api/schemas.py` is frozen at v1.0.0. Adding a field needs an ADR + version
    bump in both files; the parity test will fail the build otherwise, on purpose.
 4. **mobile** — `apps/mobile/index.ts` replaces `expo/AppEntry.js` because pnpm hoists `expo` to
