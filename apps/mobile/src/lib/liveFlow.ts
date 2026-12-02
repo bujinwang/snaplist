@@ -256,3 +256,23 @@ export function jobLatencyMs(job: JobResponse): number {
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/**
+ * The id an analytics event must carry — the SERVER item id whenever one exists.
+ *
+ * `POST /v1/events` binds `item_id` to the caller: it looks the uuid up with
+ * `repository.get_item(..., user_id=caller.user_id)` and answers **404** for anything it cannot
+ * resolve (apps/api/routers/events.py rule 3). The local `DraftItem.item_id` is a client-side
+ * screen key that the server has never seen, so emitting it in live mode 404s every event — and
+ * the emitter drops a failed send with a console warning (analytics.ts), so the funnel loses the
+ * row silently.
+ *
+ * The reports also join on this id (`activation_items_exported_7d`, `tool_time_ms` per item), so
+ * mixing the two ids would split one item into two. One helper, used by every screen, is the only
+ * way that cannot drift: the local id is correct exactly when the item never reached the server
+ * (mock mode, or a capture that failed before create).
+ */
+export function eventItemId(item: Pick<DraftItem, "item_id" | "server_item_id">): string {
+  const serverId = typeof item.server_item_id === "string" ? item.server_item_id.trim() : "";
+  return serverId.length > 0 ? serverId : item.item_id;
+}
