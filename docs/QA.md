@@ -1052,6 +1052,15 @@ rubric validator, the E3-T3 evidence-basis gate and their tests. Re-run these be
 — a table like this is exactly the kind of number that goes stale quietly, which is why this
 section carries the commit it was measured at.
 
+> **Corrected 2026-12-02 — the mobile half of gate 2 is stale.** The `apps/mobile 39 / 39` row
+> above is the 2026-11-15 snapshot at `fc242d0`. On current `origin/master` (`cf89803`),
+> `cd apps/mobile && node --test test/*.test.mjs` reports **154 tests, 154 pass, 0 fail**, and
+> `npx tsc --noEmit` exits 0; `pnpm -w test` exits 0 with the same mobile result. Coverage added
+> since then includes five files that did not exist at `fc242d0`:
+> `test/api-client.test.mjs`, `test/analytics-auth.test.mjs`, `test/event-item-id.test.mjs`,
+> `test/export-paywall-live.test.mjs` and `test/live-reconcile.test.mjs`. The instruction to
+> re-run before quoting still stands.
+
 ## 10. Named residuals (deliberately NOT solved here)
 
 - **R1 (#18) — `failure_mix_unattributable=<n>`.** Items with events but no surviving `jobs`
