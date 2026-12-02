@@ -8,6 +8,16 @@
     "scheme": "snaplist",
     "newArchEnabled": false,
     "assetBundlePatterns": ["**/*"],
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "SnapList uses the camera to photograph the garment you are selling.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ]
+    ],
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.snaplist.app",

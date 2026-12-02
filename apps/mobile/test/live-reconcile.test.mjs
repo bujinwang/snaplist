@@ -57,6 +57,7 @@ const {
   MAX_COLORS,
   capColors,
   coerceReasonCode,
+  createInputFor,
   idempotencyKeyFor,
   jobLatencyMs,
   nextLiveStep,
@@ -311,6 +312,56 @@ test("retry in mock mode only rewinds the simulated pipeline", () => {
   assert.equal(retried.status, "queued");
   assert.equal(retried.reason_code, undefined);
   assert.equal(retried.idempotency_key, "upload-12345");
+});
+
+// ---------------------------------------------------------------------------------------------
+// The create body describes the captured photo (E6-T2)
+// ---------------------------------------------------------------------------------------------
+
+test("createInputFor describes the draft's own captured bytes", () => {
+  const photo = draft({
+    photo_content_type: "image/jpeg",
+    photo_byte_size: 287,
+    photo_sha256: "c39d3e823b0e9af12653da88d5021c6cf0f908ee0ec25d492354ede59a3c8a39",
+    photo_filename: "capture.jpg",
+  });
+  assert.deepEqual(createInputFor(photo), {
+    filename: "capture.jpg",
+    content_type: "image/jpeg",
+    byte_size: 287,
+    source_sha256: "c39d3e823b0e9af12653da88d5021c6cf0f908ee0ec25d492354ede59a3c8a39",
+  });
+});
+
+test("createInputFor never invents a description for a draft with no photo", () => {
+  // A mock capture, or a draft persisted before E6-T2. The old code would have sent the 8x8
+  // fixture's constants here, which is exactly the bug this ticket removes.
+  assert.equal(createInputFor(draft()), null);
+  assert.equal(createInputFor(draft({ photo_content_type: "image/jpeg" })), null);
+  assert.equal(createInputFor(draft({ photo_byte_size: 10, photo_sha256: "a".repeat(64) })), null);
+  assert.equal(
+    createInputFor(
+      draft({ photo_content_type: "image/jpeg", photo_byte_size: 10 }),
+    ),
+    null,
+  );
+});
+
+test("createInputFor rejects a digest or size the API's pattern would 422", () => {
+  const base = {
+    photo_content_type: "image/jpeg",
+    photo_byte_size: 10,
+    photo_sha256: "a".repeat(64),
+  };
+  // Uppercase hex and a short digest both fail `^[0-9a-f]{64}$` in apps/api/requests.py.
+  assert.equal(createInputFor(draft({ ...base, photo_sha256: "A".repeat(64) })), null);
+  assert.equal(createInputFor(draft({ ...base, photo_sha256: "abc" })), null);
+  // Zero / negative / non-finite sizes are refused rather than sent as a 0-byte upload.
+  assert.equal(createInputFor(draft({ ...base, photo_byte_size: 0 })), null);
+  assert.equal(createInputFor(draft({ ...base, photo_byte_size: -1 })), null);
+  assert.equal(createInputFor(draft({ ...base, photo_byte_size: Number.NaN })), null);
+  // The default filename is only used when the draft did not store one.
+  assert.equal(createInputFor(draft(base)).filename, "capture.jpg");
 });
 
 // ---------------------------------------------------------------------------------------------

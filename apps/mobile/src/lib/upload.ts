@@ -1,5 +1,5 @@
 /**
- * The bytes half of the two-step upload (E6-T3).
+ * The bytes half of the two-step upload (E6-T3; the real captured photo since E6-T2).
  *
  * `POST /v1/items` returns a signed `upload_url`; the photo is PUT to it separately. The signed
  * route is unauthenticated (the signature is the capability) and accepts four image types —
@@ -8,8 +8,9 @@
  *
  * Native and web take different paths:
  *   - Native: `FileSystem.uploadAsync(..., BINARY_CONTENT)` streams the staged file;
- *   - Web: `uploadAsync` is unavailable, so the fixture's `data:` URI is read with `fetch`,
- *     turned into a blob, and PUT with `fetch`.
+ *   - Web: `uploadAsync` is unavailable, so the source is read with `fetch`, turned into a
+ *     blob, and PUT with `fetch`. A camera capture on web is already a `data:` URI, which the
+ *     same `fetch` reads — there is no separate path for it.
  *
  * A 2xx is success. A 409 means the item was already processed (a retry after the worker
  * finished); the caller treats that as "bytes are there, poll the job". Every other status is
