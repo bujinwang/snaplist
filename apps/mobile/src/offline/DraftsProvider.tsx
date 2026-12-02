@@ -35,6 +35,36 @@ import {
 import { loadDraftItems, saveDraftItems } from "./storage";
 import { track } from "../lib/analytics";
 import { DraftItem, ItemAttributes, ReasonCode } from "../lib/types";
+import { hasApi } from "../lib/env";
+import { api, uploadSource } from "../lib/api";
+import {
+  ApiError,
+  type AssetPackResponse,
+  type JobResponse,
+} from "../lib/apiCore";
+import { ensureFixtureSourceUri } from "../lib/fixture";
+import {
+  FIXTURE_BYTE_SIZE,
+  FIXTURE_CONTENT_TYPE,
+  FIXTURE_FILENAME,
+  FIXTURE_SHA256,
+} from "../lib/fixture";
+import {
+  capColors,
+  errorMessage,
+  idempotencyKeyFor,
+  jobLatencyMs,
+  nextLiveStep,
+  reconcileCreate,
+  withCreateFailure,
+  withJobDone,
+  withJobFailed,
+  withJobRunning,
+  withQuotaBlock,
+  withUploadFailure,
+  withUploadSuccess,
+} from "../lib/liveFlow";
+import { useAuth } from "../auth/AuthProvider";
 
 // NOTE: in live mode this MUST come from GET /v1/usage (CONTRACTS §8) — never a
 // hardcoded constant. This mock value (3, the free tier) is used only when there
@@ -54,7 +84,11 @@ interface DraftsState {
   simulatePatchFailure: boolean;
   capture: (mode: "single" | "batch", batchIndex?: number) => Promise<CaptureResult>;
   retry: (itemId: string) => void;
-  patchAttributes: (itemId: string, patch: Partial<ItemAttributes>) => Promise<void>;
+  patchAttributes: (
+    itemId: string,
+    patch: Partial<ItemAttributes>,
+    fieldsTouched?: number,
+  ) => Promise<void>;
   requestOnModel: (itemId: string, modelCard: string) => Promise<void>;
   upgradeToPro: (variant: "a" | "b" | "c") => void;
   toggleSimulatePatchFailure: () => void;
@@ -76,6 +110,9 @@ function delay(ms: number): Promise<void> {
 
 export function DraftsProvider(props: { children: React.ReactNode }): JSX.Element {
   const { children } = props;
+  // App nests DraftsProvider inside AuthProvider. Live requests must not start until the
+  // anonymous session (and therefore the API auth source) exists.
+  const auth = useAuth();
   const [items, setItemsState] = useState<DraftItem[]>([]);
   const [isPro, setIsPro] = useState(false);
   const [online, setOnlineState] = useState(true);
@@ -100,11 +137,11 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     [commit],
   );
 
-  // ---- job simulation (mock pipeline) ---------------------------------------
-  const process = useCallback(
+  // ---- mock pipeline (API_BASE unset) — byte-for-byte the original behaviour --
+  const runMockPipeline = useCallback(
     async (itemId: string): Promise<void> => {
       updateItem(itemId, (it) => ({ ...it, status: "running" }));
-      await delay(700); // upload + enqueue
+      await delay(700); // simulated upload + enqueue
       const result = simulateJob(itemId);
       if (result.status === "failed") {
         const reason: ReasonCode = result.reason_code ?? "internal";
@@ -122,31 +159,295 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
         job_latency_ms: lat.job_latency_ms,
         prettify_latency_ms: lat.prettify_latency_ms,
         attrs_latency_ms: lat.attrs_latency_ms,
-        // attributes are attached by the caller (mockData) via a second pass to
-        // keep this module free of attribute generation details:
       }));
+      // Attach attributes from the same generator used at capture time.
+      const it = itemsRef.current.find((d) => d.item_id === itemId);
+      if (it && it.status === "done" && !it.attributes) {
+        updateItem(itemId, (d) => ({ ...d, attributes: makeMockAttributes(itemId) }));
+      }
     },
     [updateItem],
   );
 
-  // attach mock attributes when a job finishes — done here so DraftsProvider owns
-  // the full item transition without re-importing the attribute generator twice.
-  const processWithAttributes = useCallback(
+  // ---- live pipeline (API_BASE set) -----------------------------------------
+  // Signed upload URLs are capabilities with a TTL, so they are held in memory only and
+  // re-requested by replaying the create with the stored idempotency key.
+  const uploadUrlsRef = useRef<Map<string, string>>(new Map());
+  const createInFlightRef = useRef<
+    Map<string, Promise<"started" | "quota" | "failed">>
+  >(new Map());
+  const pipelineInFlightRef = useRef<Set<string>>(new Set());
+
+  /**
+   * `POST /v1/items` (idempotent). Writes the server ids back, keeps a fresh signed URL in
+   * memory, and emits `upload_started` only now — the event carries the server item id because
+   * the events route 404s an id that does not belong to the caller.
+   */
+  const createOnServer = useCallback(
+    (itemId: string): Promise<"started" | "quota" | "failed"> => {
+      const existing = createInFlightRef.current.get(itemId);
+      if (existing) return existing;
+
+      const run = (async (): Promise<"started" | "quota" | "failed"> => {
+        const draft = itemsRef.current.find((d) => d.item_id === itemId);
+        if (!draft) return "failed";
+
+        // Only the first successful create is an `upload_started`. An idempotent replay
+        // (retry after an expired upload URL) must not double-count the funnel.
+        const firstCreate = !draft.server_item_id;
+        const key = idempotencyKeyFor(draft);
+        // Persist the key BEFORE the request. If the response is lost, the next attempt
+        // replays this key and recovers the original item instead of spending another unit.
+        updateItem(itemId, (it) => ({
+          ...it,
+          idempotency_key: key,
+          status: "running",
+          upload_state: "pending",
+          blocked_by_quota: false,
+          reason_code: undefined,
+          last_error: undefined,
+        }));
+
+        try {
+          const created = await api.createItem(
+            {
+              filename: FIXTURE_FILENAME,
+              content_type: FIXTURE_CONTENT_TYPE,
+              byte_size: FIXTURE_BYTE_SIZE,
+              source_sha256: FIXTURE_SHA256,
+            },
+            key,
+          );
+
+          updateItem(itemId, (it) => reconcileCreate(it, created));
+          if (created.upload_url) {
+            uploadUrlsRef.current.set(itemId, created.upload_url);
+          }
+
+          if (firstCreate) {
+            const current = itemsRef.current.find((d) => d.item_id === itemId) ?? draft;
+            track("upload_started", {
+              item_id: created.item_id,
+              source: "camera",
+              capture_mode: current.capture_mode,
+              ...(current.capture_mode === "batch" && current.batch_index !== undefined
+                ? { batch_index: current.batch_index }
+                : {}),
+            });
+          }
+
+          if (!created.upload_url) {
+            updateItem(itemId, (it) =>
+              withUploadFailure(it, "The API did not return an upload URL."),
+            );
+            return "failed";
+          }
+          return "started";
+        } catch (err) {
+          if (err instanceof ApiError && err.isQuotaExceeded) {
+            // The photo is kept: the paywall interacts with drafts, never with the camera.
+            updateItem(itemId, (it) => withQuotaBlock(it));
+            return "quota";
+          }
+          updateItem(itemId, (it) => withCreateFailure(it, errorMessage(err)));
+          return "failed";
+        }
+      })();
+
+      const tracked = run.finally(() => {
+        createInFlightRef.current.delete(itemId);
+      });
+      createInFlightRef.current.set(itemId, tracked);
+      return tracked;
+    },
+    [updateItem],
+  );
+
+  /** PUT the staged bytes to the signed URL. A 409 means they are already there. */
+  const uploadOnServer = useCallback(
+    async (itemId: string): Promise<boolean> => {
+      const draft = itemsRef.current.find((d) => d.item_id === itemId);
+      if (!draft) return false;
+      if (draft.upload_state === "uploaded") return true;
+
+      const uploadUrl = uploadUrlsRef.current.get(itemId);
+      if (!uploadUrl) {
+        updateItem(itemId, (it) =>
+          withUploadFailure(it, "No upload URL is available; retry to request a fresh one."),
+        );
+        return false;
+      }
+
+      let sourceUri: string;
+      try {
+        sourceUri = await ensureFixtureSourceUri();
+        updateItem(itemId, (it) => ({ ...it, source_uri: sourceUri }));
+      } catch (err) {
+        updateItem(itemId, (it) => withUploadFailure(it, errorMessage(err)));
+        return false;
+      }
+
+      try {
+        await uploadSource(uploadUrl, sourceUri, FIXTURE_CONTENT_TYPE);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          // The worker already processed this photo; polling will pick it up.
+          uploadUrlsRef.current.delete(itemId);
+          updateItem(itemId, (it) => withUploadSuccess(it));
+          return true;
+        }
+        updateItem(itemId, (it) => withUploadFailure(it, errorMessage(err)));
+        return false;
+      }
+
+      uploadUrlsRef.current.delete(itemId); // one-shot signed capability
+      updateItem(itemId, (it) => withUploadSuccess(it));
+      return true;
+    },
+    [updateItem],
+  );
+
+  /** `GET /v1/jobs/{id}` with backoff, then `GET /v1/items/{id}` on `done`. */
+  const pollJob = useCallback(
+    async (itemId: string, jobId: string, serverItemId: string): Promise<void> => {
+      const MAX_ATTEMPTS = 90;
+      let waitMs = 700;
+
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+        if (!onlineRef.current) {
+          updateItem(itemId, (it) =>
+            it.status === "done" ? it : { ...it, status: "queued" },
+          );
+          return;
+        }
+
+        let job: JobResponse;
+        try {
+          job = await api.getJob(jobId);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            const message = err.message;
+            updateItem(itemId, (it) => withJobFailed(it, "internal", message));
+            return;
+          }
+          // Transient transport failure: keep the draft and back off.
+          updateItem(itemId, (it) => ({ ...it, last_error: errorMessage(err) }));
+          await delay(waitMs);
+          waitMs = Math.min(Math.round(waitMs * 1.5), 10000);
+          continue;
+        }
+
+        if (job.state === "done") {
+          let pack: AssetPackResponse;
+          try {
+            pack = await api.getItem(serverItemId);
+          } catch (err) {
+            updateItem(itemId, (it) => withJobFailed(it, "internal", errorMessage(err)));
+            return;
+          }
+          const attributes = pack.attributes;
+          if (!attributes) {
+            updateItem(itemId, (it) =>
+              withJobFailed(it, "internal", "The job finished without attributes."),
+            );
+            return;
+          }
+          const latency = jobLatencyMs(job);
+          updateItem(itemId, (it) => withJobDone(it, attributes, latency));
+          return;
+        }
+
+        if (job.state === "failed") {
+          updateItem(itemId, (it) => withJobFailed(it, job.reason_code));
+          return;
+        }
+
+        updateItem(itemId, (it) => withJobRunning(it));
+        await delay(waitMs);
+        waitMs = Math.min(Math.round(waitMs * 1.5), 10000);
+      }
+
+      updateItem(itemId, (it) =>
+        withJobFailed(it, "internal", "Timed out waiting for the job."),
+      );
+    },
+    [updateItem],
+  );
+
+  /** Create (if needed) → upload → poll. Safe to call for resume and retry. */
+  const runLivePipeline = useCallback(
     async (itemId: string): Promise<void> => {
-      await process(itemId);
-      const it = itemsRef.current.find((d) => d.item_id === itemId);
-      if (it && it.status === "done" && !it.attributes) {
-        // Attach attributes from the same generator used at capture time.
-        updateItem(itemId, (d) => ({ ...d, attributes: makeMockAttributes(itemId) }));
+      if (pipelineInFlightRef.current.has(itemId)) return;
+      pipelineInFlightRef.current.add(itemId);
+      try {
+        let draft = itemsRef.current.find((d) => d.item_id === itemId);
+        if (!draft || draft.status === "done" || draft.blocked_by_quota) return;
+
+        if (!onlineRef.current) {
+          updateItem(itemId, (it) =>
+            it.status === "done" ? it : { ...it, status: "queued" },
+          );
+          return;
+        }
+
+        if (draft.upload_state !== "uploaded") {
+          // Replay the create when there is no usable signed URL (first attempt, resume, or a
+          // failed upload). The stored key makes the replay return the SAME item and job.
+          const needsCreate =
+            draft.upload_state === "failed" ||
+            !draft.server_item_id ||
+            !draft.server_job_id ||
+            !uploadUrlsRef.current.has(itemId);
+          if (needsCreate) {
+            const outcome = await createOnServer(itemId);
+            if (outcome !== "started") return;
+          }
+
+          if (!onlineRef.current) {
+            updateItem(itemId, (it) =>
+              it.status === "done" ? it : { ...it, status: "queued" },
+            );
+            return;
+          }
+
+          const uploaded = await uploadOnServer(itemId);
+          if (!uploaded) return;
+        }
+
+        draft = itemsRef.current.find((d) => d.item_id === itemId);
+        if (!draft || !draft.server_item_id || !draft.server_job_id) {
+          updateItem(itemId, (it) =>
+            withJobFailed(it, "internal", "The draft has no server job id."),
+          );
+          return;
+        }
+        await pollJob(itemId, draft.server_job_id, draft.server_item_id);
+      } finally {
+        pipelineInFlightRef.current.delete(itemId);
       }
     },
-    [process, updateItem],
+    [createOnServer, pollJob, updateItem, uploadOnServer],
   );
 
   // ---- capture --------------------------------------------------------------
   const capture = useCallback(
     async (mode: "single" | "batch", batchIndex?: number): Promise<CaptureResult> => {
       const id = newItemId();
+
+      if (hasApi) {
+        // Persist BEFORE the network call: the photo and its idempotency key must survive a
+        // crash between the tap and the response. The server is the quota authority, so the
+        // mock free-tier counter below is not consulted in live mode.
+        const item = createDraftItem(mode, batchIndex, id);
+        commit([item, ...itemsRef.current]);
+        if (!onlineRef.current) return { quotaExceeded: false, itemId: id };
+
+        const outcome = await createOnServer(id);
+        if (outcome === "started") void runLivePipeline(id);
+        return { quotaExceeded: outcome === "quota", itemId: id };
+      }
+
+      // ---- mock mode (unchanged) ----
       track("upload_started", {
         item_id: id,
         source: "camera",
@@ -170,10 +471,10 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
       const item = createDraftItem(mode, batchIndex, id);
       commit([item, ...itemsRef.current]);
-      if (onlineRef.current) void processWithAttributes(id);
+      if (onlineRef.current) void runMockPipeline(id);
       return { quotaExceeded: false, itemId: id };
     },
-    [isPro, commit, processWithAttributes],
+    [isPro, commit, createOnServer, runLivePipeline, runMockPipeline],
   );
 
   const retry = useCallback(
@@ -184,23 +485,37 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
         reason_code: undefined,
         retry_count: it.retry_count + 1,
         blocked_by_quota: false,
+        last_error: undefined,
+        // `upload_state` is left alone on purpose: "uploaded" means the bytes are already
+        // there (poll the job), while "failed"/"pending" makes the live pipeline replay the
+        // idempotent create for a fresh signed URL.
       }));
-      if (onlineRef.current) void processWithAttributes(itemId);
+      if (!onlineRef.current) return;
+      if (hasApi) void runLivePipeline(itemId);
+      else void runMockPipeline(itemId);
     },
-    [updateItem, processWithAttributes],
+    [runLivePipeline, runMockPipeline, updateItem],
   );
 
   const patchAttributes = useCallback(
-    async (itemId: string, patch: Partial<ItemAttributes>): Promise<void> => {
+    async (
+      itemId: string,
+      patch: Partial<ItemAttributes>,
+      fieldsTouched?: number,
+    ): Promise<void> => {
       const current = itemsRef.current.find((it) => it.item_id === itemId);
       if (!current || !current.attributes) {
         throw new Error("item has no attributes to patch");
       }
       const prevAttrs = current.attributes;
-      const nextAttrs: ItemAttributes = { ...prevAttrs, ...patch };
+      const merged: ItemAttributes = { ...prevAttrs, ...patch };
+      // The server caps `colors` at three; the old multi-select did not.
+      const nextAttrs: ItemAttributes = { ...merged, colors: capColors(merged.colors) };
       updateItem(itemId, (it) => ({ ...it, attributes: nextAttrs }));
 
-      await delay(250); // simulated PATCH round-trip
+      if (!hasApi) {
+        await delay(250); // simulated PATCH round-trip (mock mode only)
+      }
 
       if (simulatePatchFailureRef.current) {
         // Rollback the optimistic update and surface the failure to the caller.
@@ -208,6 +523,27 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
         setSimulatePatchFailureState(false);
         updateItem(itemId, (it) => ({ ...it, attributes: prevAttrs }));
         throw new Error("simulated_offline_patch_failure");
+      }
+
+      if (hasApi) {
+        const serverItemId = current.server_item_id;
+        if (!serverItemId) {
+          updateItem(itemId, (it) => ({ ...it, attributes: prevAttrs }));
+          throw new ApiError(
+            0,
+            "invalid_request",
+            "This item has no server id yet; wait for the upload to finish.",
+          );
+        }
+        try {
+          const saved = await api.patchAttributes(serverItemId, nextAttrs, fieldsTouched);
+          // The server is authoritative about what it stored.
+          updateItem(itemId, (it) => ({ ...it, attributes: saved }));
+        } catch (err) {
+          updateItem(itemId, (it) => ({ ...it, attributes: prevAttrs }));
+          throw err;
+        }
+        return;
       }
     },
     [updateItem],
@@ -242,20 +578,25 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
   const upgradeToPro = useCallback((variant: "a" | "b" | "c"): void => {
     setIsPro(true);
-    track("subscription_started", {
-      plan: "pro",
-      paywall_variant: variant,
-      amount_cents: 4900,
-      currency: "usd",
-    });
+    // `subscription_started` is written server-side from the Stripe webhook in live mode; the
+    // client must not emit it. Mock mode still demonstrates the funnel event.
+    if (!hasApi) {
+      track("subscription_started", {
+        plan: "pro",
+        paywall_variant: variant,
+        amount_cents: 4900,
+        currency: "usd",
+      });
+    }
     // A successful upgrade clears any quota-blocked drafts so they can process.
     itemsRef.current
       .filter((it) => it.blocked_by_quota)
       .forEach((it) => {
         updateItem(it.item_id, (d) => ({ ...d, blocked_by_quota: false }));
-        void processWithAttributes(it.item_id);
+        if (hasApi) void runLivePipeline(it.item_id);
+        else void runMockPipeline(it.item_id);
       });
-  }, [processWithAttributes, updateItem]);
+  }, [runLivePipeline, runMockPipeline, updateItem]);
 
   const toggleSimulatePatchFailure = useCallback((): void => {
     const next = !simulatePatchFailureRef.current;
@@ -270,16 +611,16 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
       if (next) {
         // Reconnect: resume anything left in queued/running and retry failures.
         itemsRef.current.forEach((it) => {
-          if (
-            (it.status === "queued" || it.status === "running" || it.status === "failed") &&
-            !it.blocked_by_quota
-          ) {
-            void processWithAttributes(it.item_id);
+          if (it.blocked_by_quota) return;
+          if (it.status !== "queued" && it.status !== "running" && it.status !== "failed") {
+            return;
           }
+          if (hasApi) void runLivePipeline(it.item_id);
+          else void runMockPipeline(it.item_id);
         });
       }
     },
-    [processWithAttributes],
+    [runLivePipeline, runMockPipeline],
   );
 
   const removeItem = useCallback(
@@ -289,8 +630,34 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     [commit],
   );
 
-  // ---- load + resume on mount ----------------------------------------------
+  // ---- usage bootstrap (live mode only) ------------------------------------
+  // `GET /v1/usage` is the only source for the plan; the server, not a constant, decides
+  // whether the caller is Pro. Advisory: a failure must not stop the draft queue loading.
   useEffect(() => {
+    if (!hasApi || !auth.ready) return;
+    let active = true;
+    void (async () => {
+      try {
+        const usage = await api.getUsage();
+        if (active) setIsPro(usage.plan === "pro");
+      } catch {
+        // Leave the default (Free) and let the queue proceed.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [auth.ready]);
+
+  // ---- load + resume on mount ----------------------------------------------
+  // `auth.ready` flips after the first paint. The ref keeps that transition from loading and
+  // resuming the queue twice in mock mode (where `hasApi` is false and this effect does not
+  // wait on auth at all).
+  const didLoadRef = useRef(false);
+  useEffect(() => {
+    if (didLoadRef.current) return;
+    if (hasApi && !auth.ready) return;
+    didLoadRef.current = true;
     let active = true;
     void (async () => {
       const loaded = await loadDraftItems();
@@ -298,18 +665,19 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
       commit(loaded);
       // Resume any job interrupted by a force-quit (never lose a photo).
       loaded.forEach((it) => {
-        if (
-          (it.status === "queued" || it.status === "running") &&
-          !it.blocked_by_quota
-        ) {
-          void processWithAttributes(it.item_id);
+        if (it.blocked_by_quota) return;
+        if (hasApi) {
+          // Server ids -> the two GETs; no ids -> replay the stored idempotency key.
+          if (nextLiveStep(it) !== "none") void runLivePipeline(it.item_id);
+        } else if (it.status === "queued" || it.status === "running") {
+          void runMockPipeline(it.item_id);
         }
       });
     })();
     return () => {
       active = false;
     };
-  }, [commit, processWithAttributes]);
+  }, [auth.ready, commit, runLivePipeline, runMockPipeline]);
 
   const value: DraftsState = {
     items,
