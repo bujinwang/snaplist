@@ -167,6 +167,17 @@ Test counts: **163 pytest** (128 API + 27 vision + 8 evals — QA's three new fi
 | — | E5-T3 job worker | **built — Pip, 2026-10-28, second session (§13)**: claim/run/retry/recover all real; every built-in handler still terminates `failed(INTERNAL)` until the vision stages land | §13 |
 | — | E8-T1/T2 Stripe | **501**, names the missing secret | §3 P |
 
+> **Corrected 2026-12-01 — the table above is the 2026-10-28 state.** Since it was written:
+> E5-T5 asymmetric JWTs and the ADR-003 merge landed (§21, `apps/api/auth.py`,
+> `apps/api/routers/account.py`); E5-T4 storage and the signed-upload flow landed (the
+> `# E5-T4 — Storage` addendum below, `apps/api/routers/uploads.py`); the E1/E2/E3 vision stages
+> and the E4 VTON adapter seam are implemented in `packages/vision/` (their model backends still
+> raise `StageNotImplemented` when torch/SDXL or credentials are absent); and E8-T2 Stripe
+> webhooks are implemented and tested (`apps/api/routers/webhooks.py`,
+> `apps/api/tests/test_webhooks.py`), while E8-T1 checkout remains 501 even with `STRIPE_SECRET`
+> (`apps/api/routers/billing.py:48-50`). The rows, and the §2 caveats they point at, are left
+> verbatim.
+
 ---
 
 ## 2. The honest caveats (read these before quoting anything above)
@@ -2322,3 +2333,32 @@ before restore: skipping asymmetric verification (3 tests red), accepting `HS256
 secret (1 red), omitting `items` from the merge loop (1 red), omitting the `merged_into`
 record (2 red), and — for the race fix — dropping the `where merged_into is null` predicate
 (2 red, including the new concurrent-different-target test).
+## 22. Addendum — E8-T4 read path: `GET /v1/paywall/variant` (2026-12-01)
+
+E8-T4's *attribution* plumbing was half-built: `profiles.paywall_variant` was assigned
+(`webhooks.assign_paywall_variant`) and stored, but **no route returned it**. The mobile paywall
+therefore derived its own variant from a hash of the subject (`apps/mobile/src/screens/
+Paywall.tsx`), which is exactly the failure ADR-005 §2 names — "if the variant lives in client
+config or is chosen at render time, then `subscription_started` cannot be attributed."
+
+**Now:** `GET /v1/paywall/variant` returns `{"variant": "a"|"b"|"c"}`. It calls the existing
+`repository.assign_paywall_variant`, which is deterministic from the account id and idempotent,
+so the read assigns on first sight and returns the same value thereafter (no read-then-write
+race, no client input). A second read is stable; a different account resolves from its own id.
+
+**Shape, and why not `Usage`.** `Usage` is frozen (`extra="forbid"` + a zod mirror pinned by
+`test_contract_parity.py`), so adding a field there is a contract version bump. The response
+model (`PaywallVariantResponse`) lives in `apps/api/responses.py` and is mirrored in
+`packages/shared/src/schemas.ts` — the same treatment `ExportBatchResponse` got. It is registered
+in the parity test's model list, so the "no pydantic model without a zod mirror" guard covers it.
+`CONTRACT_VERSION` does not move.
+
+**Not done, deliberately:** the mobile screen still derives the mock variant, because the app has
+no live backend wiring yet (every screen is mock; `expo-camera` is not installed, so capture is a
+tap). The comment on `Paywall.tsx` now names the route and says live mode must use it. Wiring the
+client to the route is part of the larger "mobile live mode" work, not this ticket.
+
+**Verified:** `ruff` clean; API suite **444 passed / 1 skipped** (SQLite) and PG-parametrized
+paywall + parity **17 passed**; whole-repo pytest **1086 passed / 5 skipped / 1 xfailed**; JS
+`packages/shared` 81/81 (one new zod test). Mutations red before restore: returning a random
+variant (3 tests), dropping the auth dependency (1 test).

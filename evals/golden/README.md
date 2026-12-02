@@ -1,5 +1,14 @@
 # evals/golden — the golden set (E0-T1)
 
+> **STATUS UPDATE 2026-12-01 — U1 is MET.** The U1-status sentences below are earlier records and
+> are kept verbatim. `evals/golden-review/point_review_register.json` now has 20/20 `reviewed` rows
+> with `provenance: ai-assisted:birefnet+point-reviewed` and
+> `edit_distance_threshold.value_status = "SET"`; `python -m evals.tools.validate_point_reviews`
+> prints `20/20 point-reviewed, U1 MET (edit-distance threshold SET)`. All 20 masked entries in
+> `evals/golden/manifest.draft.json` carry `mask_source: ai-assisted:birefnet+point-reviewed`.
+> This changes no other local fact: the `evals/golden/**` binaries are still not committed, and the
+> 10 slots listed in the 2026-11-12 amendment are still synthetic.
+
 **Current state (2026-11-08): 40 real photos, 20 masks and `manifest.json` exist ON THIS
 MACHINE ONLY.** The repo is public and the downloaded photos are all-rights-reserved, so
 `photos/`, `masks/` and `manifest.json` are deliberately kept out of git by

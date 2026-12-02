@@ -33,6 +33,7 @@ import { useDrafts } from "../offline/DraftsProvider";
 import { useNav } from "../navigation/NavContext";
 import { failureCopy } from "../lib/failureCopy";
 import { applyHumanConfirmation } from "../lib/attributes";
+import { capColors } from "../lib/liveFlow";
 import {
   CONDITIONS,
   DraftItem,
@@ -195,12 +196,18 @@ function ReviewItem(props: { item: DraftItem }): JSX.Element {
     // field's confidence raised and the field off `needs_review`. Passing a partial patch
     // (`{ confidence: { [field]: 1 } }`) would look equivalent locally but the provider
     // merges shallowly, so it would wipe every other field's score on the way through.
+    // The server enforces at most three colours (`apps/api/schemas.py`); the multi-select must
+    // not build a payload it will reject with a 422. Capping `value` before the confirmation
+    // keeps the optimistic screen state and the PATCH payload identical.
+    if (field === "colors" && Array.isArray(value)) {
+      value = capColors(value);
+    }
     const nextAttrs = applyHumanConfirmation(prev, field, value);
     setDraftAttrs(nextAttrs);
     draftAttrsRef.current = nextAttrs;
     setPatchError(null);
     try {
-      await drafts.patchAttributes(item.item_id, nextAttrs);
+      await drafts.patchAttributes(item.item_id, nextAttrs, touchedRef.current.size);
     } catch {
       // Optimistic update rolled back (provider reverted + we revert locally). `prev` is a
       // whole snapshot, so the confidence map and needs_review roll back with it.

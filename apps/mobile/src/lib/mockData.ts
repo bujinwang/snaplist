@@ -153,6 +153,9 @@ export function createDraftItem(
   const h = hashString(id);
   return {
     item_id: id,
+    // Generated once per draft and reused on retry. Unused in mock mode, but the live path
+    // persists it before the first `POST /v1/items` (see liveFlow.idempotencyKeyFor).
+    idempotency_key: uuidv4(),
     capture_mode: mode,
     batch_index: batchIndex,
     originalColor: pick(ORIGINAL_COLORS, h),

@@ -77,3 +77,23 @@ class ExportBatchResponse(BaseModel):
     #: Non-empty on a partial export, which is still a 200. Only "every row refused" is a 422.
     refused: list[RefusedRowModel] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+class PaywallVariantResponse(BaseModel):
+    """`GET /v1/paywall/variant` — the server-assigned, sticky A/B variant (ADR-005 §2, E8-T4).
+
+    Why a dedicated route and not a field on `Usage`: `Usage` is frozen (`extra="forbid"` and a
+    zod mirror pinned by `test_contract_parity.py`), so adding a field there is a contract
+    version bump. This is the same call `responses.py`'s export report made — a v1 addition with
+    no external consumer yet lives here, not in `schemas.py`.
+
+    Why it exists at all: ADR-005 §2 says the variant must be assigned server-side, or
+    `subscription_started` cannot be attributed. It was assigned and stored but never *read back*
+    by any client, so the mobile paywall derived its own — exactly the failure the ADR forbids.
+    This is the read path.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: One of `a` / `b` / `c`, derived from the account and sticky for its life.
+    variant: str = Field(pattern="^[abc]$")

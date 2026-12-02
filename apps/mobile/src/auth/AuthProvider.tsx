@@ -15,12 +15,20 @@
  * is a native module.
  */
 
-import React, { createContext, useContext, useEffect, useRef, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 import { config, hasSupabase } from "../lib/env";
 import { uuidv4 } from "../lib/uuid";
 import { configureAnalytics } from "../lib/analytics";
+import { configureApiAuth } from "../lib/api";
 
 function createSupabaseClient(): SupabaseClient | null {
   if (!hasSupabase) return null;
@@ -39,6 +47,12 @@ export interface AuthState {
   subject: string;
   userId: string | null;
   isAnon: boolean;
+  /**
+   * The Supabase access token for `Authorization: Bearer ...`, or null when there is no
+   * session (mock mode, or a deployment without Supabase). The live API client calls this per
+   * request so a refreshed token is picked up.
+   */
+  getAccessToken: () => Promise<string | null>;
   signInWithMagicLink: (email: string) => Promise<void>;
   signInWithApple: () => Promise<void>;
   signInWithGoogle: () => Promise<void>;
@@ -66,6 +80,19 @@ export function AuthProvider(props: { children: React.ReactNode }): JSX.Element 
   const [isAnon, setIsAnon] = useState(true);
   const clientRef = useRef<SupabaseClient | null>(null);
   const sessionIdRef = useRef<string>(uuidv4());
+  /** Mirrors `userId` for the API auth source, whose closures outlive a render. */
+  const userIdRef = useRef<string | null>(null);
+
+  const getAccessToken = useCallback(async (): Promise<string | null> => {
+    const client = clientRef.current;
+    if (!client) return null;
+    try {
+      const { data } = await client.auth.getSession();
+      return data.session?.access_token ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -100,18 +127,26 @@ export function AuthProvider(props: { children: React.ReactNode }): JSX.Element 
       }
 
       if (!active) return;
+      userIdRef.current = resolvedUserId;
       setSubject(resolvedSubject);
       setUserId(resolvedUserId);
       setIsAnon(resolvedIsAnon);
       configureAnalytics({ subject: resolvedSubject, sessionId: sessionIdRef.current });
+      // Hand the API layer a live view of the identity. Done before `ready` flips so no live
+      // request can be made with an unconfigured auth source.
+      configureApiAuth({
+        getAccessToken,
+        getUserId: () => userIdRef.current,
+      });
       setReady(true);
     })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [getAccessToken]);
 
   const applyIdentity = (next: { subject: string; userId: string; isAnon: boolean }): void => {
+    userIdRef.current = next.userId;
     setSubject(next.subject);
     setUserId(next.userId);
     setIsAnon(next.isAnon);
@@ -157,6 +192,7 @@ export function AuthProvider(props: { children: React.ReactNode }): JSX.Element 
     subject,
     userId,
     isAnon,
+    getAccessToken,
     signInWithMagicLink,
     signInWithApple,
     signInWithGoogle,

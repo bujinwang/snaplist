@@ -3,6 +3,16 @@
 Role: **lead (architect)** · Run date: 2026-10-28 · Scope: planning + scaffolding only. No
 product feature was implemented (no segment/prettify/vton algorithm, no endpoint logic).
 
+> **Corrected 2026-12-01 — §1 and §3 record the 2026-10-28 scaffold, not the current tree.**
+> `apps/api/routers/` now holds `items.py`, `jobs.py`, `uploads.py`, `usage.py`, `exports.py`,
+> `events.py`, `account.py`, `billing.py` and `webhooks.py`, all registered in `apps/api/main.py`;
+> the `/v1/*` surface is no longer a bank of 501 stubs (checkout, on-model, multipart create and
+> unsupported JWT algorithms remain deliberate 501s). `infra/migrations/` holds `0001_init.sql`
+> through `0004_repository_parity.sql` plus `verify/`, not an empty directory.
+> `apps/mobile/src/screens/` holds six screens (`Capture`, `Review`, `Export`, `OnModel`,
+> `Paywall`, `Drafts`) behind `src/navigation/NavContext.tsx`, not a single screen. The dated
+> transcripts below are left verbatim.
+
 ---
 
 ## 1. What shipped
