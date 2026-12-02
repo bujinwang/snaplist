@@ -121,6 +121,7 @@ export interface PhotoFileSystem {
   ): Promise<string>;
   copyAsync(options: { from: string; to: string }): Promise<void>;
   makeDirectoryAsync(uri: string, options: { intermediates: boolean }): Promise<void>;
+  deleteAsync(uri: string, options: { idempotent: boolean }): Promise<void>;
 }
 
 /** The real implementation: the statically imported expo-file-system module. */
@@ -132,6 +133,7 @@ export const expoPhotoFileSystem: PhotoFileSystem = {
   readAsStringAsync: (uri, options) => FileSystem.readAsStringAsync(uri, options),
   copyAsync: (options) => FileSystem.copyAsync(options),
   makeDirectoryAsync: (uri, options) => FileSystem.makeDirectoryAsync(uri, options),
+  deleteAsync: (uri, options) => FileSystem.deleteAsync(uri, options),
 };
 
 /** Directory (under `documentDirectory`) holding captured originals. */
@@ -237,4 +239,44 @@ export async function prepareCapturedPhoto(
 ): Promise<PhotoDescriptor> {
   const stagedUri = await stageCapturedPhoto(sourceUri, itemId, fs);
   return describeCapturedPhoto(stagedUri, fs);
+}
+
+/**
+ * Delete the staged original for a draft that is being removed (E6-T5 lifecycle).
+ *
+ * A full-resolution phone JPEG is several megabytes. `stageCapturedPhoto` writes it to the
+ * durable directory precisely so it survives a force-quit, but that also means nothing evicts
+ * it: without this, every Remove leaks a photo forever and a long-lived install fills its disk.
+ *
+ * **Safety guard.** It deletes only a `file://` URI that lives directly inside
+ * `documentDirectory/captures/`. A `data:` URI (web) has no file. Any other URI — a camera cache
+ * path, a corrupt or hand-edited draft, a path outside the capture directory — is left alone: a
+ * draft row is not a capability to delete arbitrary files, and the one time this runs on bad
+ * data it must fail safe (leak a file) rather than delete something the app did not create.
+ *
+ * **Never throws.** The caller is removing a draft the seller asked to discard; a failed delete
+ * (already gone, read-only, no FS) must not stop the removal or surface an error. It returns
+ * whether a delete was attempted-and-succeeded, for logging only.
+ */
+export async function removeCapturedPhoto(
+  uri: string | undefined,
+  fs: PhotoFileSystem = expoPhotoFileSystem,
+): Promise<boolean> {
+  if (!uri || !uri.startsWith("file://")) return false;
+  const directory = fs.documentDirectory;
+  if (!directory) return false;
+
+  const folder = `${directory}${CAPTURE_DIRECTORY_NAME}/`;
+  // Require the URI to be a direct child of the capture folder, so `../` and sibling paths are
+  // rejected. The item id is the filename stem; the extension is one of the known image types.
+  if (!uri.startsWith(folder)) return false;
+  const rest = uri.slice(folder.length);
+  if (rest.length === 0 || rest.includes("/")) return false;
+
+  try {
+    await fs.deleteAsync(uri, { idempotent: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
