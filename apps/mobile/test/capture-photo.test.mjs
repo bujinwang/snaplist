@@ -70,6 +70,7 @@ const state = {
   copyFails: false,
   readFails: false,
   readReturnsEmpty: false,
+  deleteFails: false,
 };
 
 async function getInfoAsync(uri) {
@@ -96,11 +97,22 @@ async function makeDirectoryAsync(uri, options) {
   state.files.set(uri, "");
 }
 
+async function deleteAsync(uri, options) {
+  state.calls.push(["deleteAsync", uri, options && options.idempotent]);
+  if (state.deleteFails) throw new Error("deleteAsync: EACCES " + uri);
+  // idempotent:true means "missing is success"; a missing file otherwise throws, like the real API.
+  if (!state.files.has(uri) && !(options && options.idempotent)) {
+    throw new Error("deleteAsync: ENOENT " + uri);
+  }
+  state.files.delete(uri);
+}
+
 module.exports = {
   getInfoAsync,
   readAsStringAsync,
   copyAsync,
   makeDirectoryAsync,
+  deleteAsync,
   EncodingType: { UTF8: "utf8", Base64: "base64" },
   get documentDirectory() {
     return state.documentDirectory;
@@ -141,6 +153,7 @@ function resetDouble() {
   state.copyFails = false;
   state.readFails = false;
   state.readReturnsEmpty = false;
+  state.deleteFails = false;
   state.documentDirectory = "file:///documents/";
 }
 
@@ -468,4 +481,90 @@ test("every fallback reason has distinct seller copy with no reason code", () =>
     assert.ok(note.length > 20, "a note must actually explain the state");
     assert.doesNotMatch(note, /permission_denied|permission_blocked|camera_unavailable|camera_error/);
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// removeCapturedPhoto — the draft-removal lifecycle (E6-T5)
+//
+// A staged original is a multi-megabyte JPEG in the durable directory, so nothing evicts it.
+// Without deletion, every Remove leaks a photo forever. The guard matters as much as the
+// delete: a draft row must never be able to delete a file the app did not create.
+// ---------------------------------------------------------------------------------------------
+
+test("remove_deletes_a_staged_capture", async () => {
+  resetDouble();
+  const uri = "file:///documents/captures/item-1.jpg";
+  state.files.set(uri, FIXTURE_JPEG_BASE64);
+
+  const removed = await capturePhoto.removeCapturedPhoto(uri, capturePhoto.expoPhotoFileSystem);
+
+  assert.equal(removed, true);
+  assert.equal(state.files.has(uri), false, "the staged photo must be gone");
+  const call = state.calls.find((c) => c[0] === "deleteAsync");
+  assert.deepEqual(call, ["deleteAsync", uri, true], "delete must be idempotent");
+});
+
+test("remove_is_silent_when_the_file_is_already_gone", async () => {
+  resetDouble();
+  // No file staged. `idempotent: true` means the real API resolves; the helper returns true.
+  const removed = await capturePhoto.removeCapturedPhoto(
+    "file:///documents/captures/missing.jpg",
+    capturePhoto.expoPhotoFileSystem,
+  );
+  assert.equal(removed, true);
+});
+
+test("remove_never_throws_when_the_delete_fails", async () => {
+  resetDouble();
+  const uri = "file:///documents/captures/item-2.jpg";
+  state.files.set(uri, FIXTURE_JPEG_BASE64);
+  state.deleteFails = true;
+
+  // A discard the seller already confirmed must not fail on cleanup.
+  const removed = await capturePhoto.removeCapturedPhoto(uri, capturePhoto.expoPhotoFileSystem);
+  assert.equal(removed, false, "a failed delete reports false, it does not throw");
+});
+
+test("remove_leaves_a_web_data_uri_alone", async () => {
+  resetDouble();
+  const removed = await capturePhoto.removeCapturedPhoto(
+    "data:image/jpeg;base64," + FIXTURE_JPEG_BASE64,
+    capturePhoto.expoPhotoFileSystem,
+  );
+  assert.equal(removed, false);
+  assert.equal(state.calls.some((c) => c[0] === "deleteAsync"), false);
+});
+
+test("remove_refuses_paths_outside_the_capture_directory", async () => {
+  resetDouble();
+  // Each of these is a draft that has been corrupted or hand-edited (or a camera cache path).
+  // None may cause a delete: a draft row is not a capability to remove arbitrary files.
+  const forbidden = [
+    "file:///documents/other/item-3.jpg", // sibling directory
+    "file:///documents/captures/../secret.jpg", // traversal
+    "file:///documents/captures/sub/item-4.jpg", // nested, not a direct child
+    "file:///tmp/camera/cache.jpg", // outside documentDirectory
+    "file:///documents/captures/", // the folder itself
+    "", // empty
+  ];
+  for (const uri of forbidden) {
+    const removed = await capturePhoto.removeCapturedPhoto(uri, capturePhoto.expoPhotoFileSystem);
+    assert.equal(removed, false, `must not delete ${JSON.stringify(uri)}`);
+  }
+  assert.equal(
+    state.calls.some((c) => c[0] === "deleteAsync"),
+    false,
+    "no delete may be attempted for a non-capture path",
+  );
+});
+
+test("remove_returns_false_when_there_is_no_durable_directory", async () => {
+  resetDouble();
+  state.documentDirectory = null;
+  const removed = await capturePhoto.removeCapturedPhoto(
+    "file:///documents/captures/item-5.jpg",
+    capturePhoto.expoPhotoFileSystem,
+  );
+  assert.equal(removed, false);
+  assert.equal(state.calls.some((c) => c[0] === "deleteAsync"), false);
 });
