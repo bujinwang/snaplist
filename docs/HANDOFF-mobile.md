@@ -162,6 +162,19 @@ committed config. Nothing in `metro.config.js` was committed.
   `blocked_by_quota` and is never discarded.
 - `Drafts` screen lists every persisted item, in-flight / quota-blocked counts, §6 failure copy,
   Retry, Remove, and Review.
+- **Staged-photo lifecycle (2026-12-02).** E6-T2 stages each real capture to
+  `documentDirectory/captures/<itemId>.<ext>` — deliberately the durable directory, so a
+  force-quit keeps the photo. The consequence was a leak: `removeItem` only dropped the draft
+  row and left the multi-megabyte JPEG behind, so every Remove leaked a photo permanently.
+  `removeCapturedPhoto` (in `lib/capturePhoto.ts`) now deletes it when the draft is removed. It
+  is guarded to delete **only** a `file://` URI that is a direct child of `captures/` (no
+  traversal, no sibling dirs, no `data:` URIs), and it never throws — a discard the seller
+  confirmed must not fail on cleanup. Pinned by six `remove_*` cases in
+  `test/capture-photo.test.mjs`; the path guard is proven red by removing it, then restored.
+  Known residual: a capture that fails before upload and is Retried as a *new* item
+  (`retryDraft` clears server ids) leaves the old staged file, because the old draft row is
+  reused rather than removed. That is a smaller leak than the Remove path (it needs a retry
+  after a pre-upload failure) and is recorded here rather than silently fixed.
 
 ## E6-T6 — Batch capture
 

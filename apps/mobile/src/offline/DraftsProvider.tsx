@@ -43,7 +43,7 @@ import {
   type AssetPackResponse,
   type JobResponse,
 } from "../lib/apiCore";
-import { prepareCapturedPhoto } from "../lib/capturePhoto";
+import { prepareCapturedPhoto, removeCapturedPhoto } from "../lib/capturePhoto";
 import {
   capColors,
   createInputFor,
@@ -665,6 +665,13 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
   const removeItem = useCallback(
     (itemId: string): void => {
+      // Delete the staged original alongside the draft. The photo lives in the durable
+      // directory (E6-T2), so nothing evicts it — without this, every Remove leaks a
+      // full-resolution JPEG forever. `removeCapturedPhoto` is guarded (only a file directly
+      // under `captures/`) and never throws, so it cannot block the removal or surface an
+      // error for a discard the seller already confirmed.
+      const removed = itemsRef.current.find((it) => it.item_id === itemId);
+      void removeCapturedPhoto(removed?.source_uri);
       commit(itemsRef.current.filter((it) => it.item_id !== itemId));
     },
     [commit],
