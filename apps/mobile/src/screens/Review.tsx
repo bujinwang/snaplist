@@ -33,7 +33,7 @@ import { useDrafts } from "../offline/DraftsProvider";
 import { useNav } from "../navigation/NavContext";
 import { failureCopy } from "../lib/failureCopy";
 import { applyHumanConfirmation } from "../lib/attributes";
-import { attrsLatencyMs, capColors } from "../lib/liveFlow";
+import { attrsLatencyMs, capColors, eventItemId } from "../lib/liveFlow";
 import {
   CONDITIONS,
   DraftItem,
@@ -168,7 +168,7 @@ function ReviewItem(props: { item: DraftItem }): JSX.Element {
       if (orig && cur) {
         const edited = countEdited(orig, cur);
         track("attributes_edited", {
-          item_id: item.item_id,
+          item_id: eventItemId(item),
           edited_field_count: edited,
           fields_touched: touchedRef.current.size,
           field_names: [...touchedRef.current],
@@ -229,7 +229,7 @@ function ReviewItem(props: { item: DraftItem }): JSX.Element {
     setDecided(decision);
     const attrsMs = attrsLatencyMs(tapAt, Date.now());
     track("prettify_approved", {
-      item_id: item.item_id,
+      item_id: eventItemId(item),
       decision,
       job_latency_ms: item.job_latency_ms,
       prettify_latency_ms: item.prettify_latency_ms,
