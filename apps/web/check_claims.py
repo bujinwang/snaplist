@@ -83,6 +83,10 @@ class _PageParser(HTMLParser):
         self._heading_buf: list[str] = []
         self._skip_depth = 0  # inside <script>/<style>
         self.text_chunks: list[str] = []
+        # One entry per <a> opened, closed when </a> is seen. Tracks nested text so a link whose
+        # only content is another element (e.g. <a><span></span></a>) is still caught as empty.
+        self._link_text: list[list[str]] = []
+        self.link_text: list[str] = []
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -95,12 +99,15 @@ class _PageParser(HTMLParser):
             self.images.append(a)
         elif tag == "a":
             self.links.append(a)
+            self._link_text.append([])
         elif tag == "input" and a.get("type") == "image":
             self.images.append(a)
 
     def handle_endtag(self, tag):
         if tag in ("script", "style") and self._skip_depth:
             self._skip_depth -= 1
+        elif tag == "a" and self._link_text:
+            self.link_text.append(_norm("".join(self._link_text.pop())))
         elif tag == self._heading_tag:
             self.headings.append((tag, " ".join("".join(self._heading_buf).split())))
             self._heading_tag = None
@@ -110,6 +117,8 @@ class _PageParser(HTMLParser):
             return
         if self._heading_tag:
             self._heading_buf.append(data)
+        if self._link_text:
+            self._link_text[-1].append(data)
         self.text_chunks.append(data)
 
 
@@ -216,18 +225,17 @@ def main() -> int:
     else:
         passes.append("every <img> has alt text")
 
-    # Links must have text or an aria-label. We approximate by checking the raw
-    # tag has aria-label or that the link is not empty in the source; empty
-    # anchors are the real risk here.
+    # A link needs discernible text OR an aria-label. The first cut only regex-matched a
+    # literal `<a></a>` and left the result unused (ruff F841 in CI), which meant
+    # `<a><span></span></a>` passed as "no empty links". The parser now collects inner text
+    # per anchor, including nested elements, so the check is real.
     empty_links = [
         a
-        for a in parser.links
-        if not a.get("aria-label") and not a.get("href", "").startswith("#")
+        for a, text in zip(parser.links, parser.link_text, strict=True)
+        if not text.strip() and not a.get("aria-label", "").strip()
     ]
-    # We cannot see inner text from attrs alone; do a coarse check for `<a ...></a>`
-    # with nothing between the tags.
-    if re.search(r"<a\b[^>]*>\s*</a>", without_comments, flags=re.IGNORECASE):
-        failures.append("an <a> has no discernible text")
+    if empty_links:
+        failures.append(f"{len(empty_links)} <a> link(s) have no discernible text or aria-label")
     else:
         passes.append("no empty links")
 
