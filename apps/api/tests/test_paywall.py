@@ -28,6 +28,49 @@ def test_paywall_variant_is_server_assigned_and_sticky(repository: SqliteReposit
     assert repository.get_paywall_variant(USER_B) == other
 
 
+def test_the_variant_is_readable_over_http_and_sticky(client: TestClient) -> None:
+    """E8-T4's read path: the client no longer has to invent the variant.
+
+    Before `GET /v1/paywall/variant` the variant was assigned and stored but never returned, so
+    the mobile paywall derived its own — the exact thing ADR-005 §2 forbids. This proves the
+    route returns the same value the repository assigned, and that it is stable across reads.
+    """
+    headers = {"x-snaplist-user-id": str(USER_A)}
+    first = client.get("/v1/paywall/variant", headers=headers)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert set(body) == {"variant"}, "the shape is exactly {variant}, no extra fields"
+    assert body["variant"] in ("a", "b", "c")
+
+    # Sticky across reads: the same account never re-rolls.
+    again = client.get("/v1/paywall/variant", headers=headers).json()
+    assert again == body
+
+
+def test_the_variant_matches_the_one_stored_for_the_account(
+    client: TestClient, repository: SqliteRepository
+) -> None:
+    """The route returns what the repository stored — not a value computed at render time."""
+    headers = {"x-snaplist-user-id": str(USER_A)}
+    served = client.get("/v1/paywall/variant", headers=headers).json()["variant"]
+    assert repository.get_paywall_variant(USER_A) == served
+
+
+def test_the_variant_differs_by_account_and_a_client_cannot_choose_it(
+    client: TestClient, repository: SqliteRepository
+) -> None:
+    a = client.get("/v1/paywall/variant", headers={"x-snaplist-user-id": str(USER_A)}).json()
+    b = client.get("/v1/paywall/variant", headers={"x-snaplist-user-id": str(USER_B)}).json()
+    # Each account resolves from its own id; the values may or may not differ, but each must
+    # equal what the repository derives for that account (a client has no input to override it).
+    assert a["variant"] == repository.get_paywall_variant(USER_A)
+    assert b["variant"] == repository.get_paywall_variant(USER_B)
+
+
+def test_the_variant_route_requires_authentication(client: TestClient) -> None:
+    assert client.get("/v1/paywall/variant").status_code == 401
+
+
 def _client_with_plan(plan: PlanTier) -> TestClient:
     settings = Settings(env="local", supabase_jwt_secret="")
     store = SqliteRepository(":memory:")

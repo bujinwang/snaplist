@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Request
 
 from apps.api import usage, web
 from apps.api.auth import Caller, current_caller
+from apps.api.responses import PaywallVariantResponse
 from apps.api.schemas import Usage
 
 router = APIRouter(prefix="/v1", tags=["usage"])
@@ -28,3 +29,23 @@ def get_usage(request: Request, caller: Caller = Depends(current_caller)) -> Usa
     repository = web.repository_of(request)
     limits = usage.limits_from_settings(web.settings_of(request))
     return usage.usage_snapshot(repository, caller.user_id, limits=limits)
+
+
+@router.get(
+    "/paywall/variant",
+    response_model=PaywallVariantResponse,
+    summary="The server-assigned, sticky paywall A/B variant (ADR-005 §2)",
+)
+def get_paywall_variant(
+    request: Request, caller: Caller = Depends(current_caller)
+) -> PaywallVariantResponse:
+    """Return the caller's sticky variant, assigning it on first sight (E8-T4).
+
+    `assign_paywall_variant` is deterministic from the user id and idempotent, so calling it on
+    every read assigns exactly once and returns the same value thereafter — the variant is sticky
+    without a "have I assigned this yet?" read-then-write race. A client cannot choose it: the
+    account, not the request, decides.
+    """
+    repository = web.repository_of(request)
+    variant = repository.assign_paywall_variant(caller.user_id)
+    return PaywallVariantResponse(variant=variant)

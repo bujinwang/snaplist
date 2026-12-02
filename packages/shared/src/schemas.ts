@@ -273,6 +273,14 @@ export const ExportBatchResponse = z
   })
   .strict();
 
+// E8-T4: the server-assigned, sticky paywall A/B variant (ADR-005 §2). A dedicated read route
+// rather than a field on `Usage`, because `Usage` is frozen — see `apps/api/responses.py`.
+export const PaywallVariantResponse = z
+  .object({
+    variant: z.enum(["a", "b", "c"]),
+  })
+  .strict();
+
 /* -------------------------------------------------------------------------- */
 /* Inferred types — what apps/mobile and packages/shared commit against        */
 /* -------------------------------------------------------------------------- */
@@ -292,6 +300,7 @@ export type ExportRefusalReason = z.infer<typeof ExportRefusalReason>;
 export type ExportedRowModel = z.infer<typeof ExportedRowModel>;
 export type RefusedRowModel = z.infer<typeof RefusedRowModel>;
 export type ExportBatchResponse = z.infer<typeof ExportBatchResponse>;
+export type PaywallVariantResponse = z.infer<typeof PaywallVariantResponse>;
 
 export type GarmentCategory = (typeof GARMENT_CATEGORIES)[number];
 export type Pattern = (typeof PATTERNS)[number];

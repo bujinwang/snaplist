@@ -30,6 +30,7 @@ const models = [
   'ErrorBody', 'ErrorResponse', 'Usage', 'CheckoutRequest', 'CheckoutResponse',
   'ExportRequest',
   'ExportedRowModel', 'RefusedRowModel', 'ExportBatchResponse',
+  'PaywallVariantResponse',
 ];
 const enums = [
   'GARMENT_CATEGORIES', 'PATTERNS', 'FITS', 'CONDITIONS', 'DEFECTS',
@@ -63,6 +64,8 @@ PY_MODELS: dict[str, type[BaseModel]] = {
     "ExportedRowModel": pr.ExportedRowModel,
     "RefusedRowModel": pr.RefusedRowModel,
     "ExportBatchResponse": pr.ExportBatchResponse,
+    # E8-T4's read path for the sticky paywall variant. Also in responses.py, not schemas.py.
+    "PaywallVariantResponse": pr.PaywallVariantResponse,
 }
 
 PY_ENUMS: dict[str, object] = {

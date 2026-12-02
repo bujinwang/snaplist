@@ -5,9 +5,11 @@
  * Hard rules honoured here:
  * - The paywall states the plan AND the limit in the seller's own words; it never
  *   claims a feature the API would 402 on. (For v1, Pro = 400 items/month.)
- * - `paywall_variant` is SERVER-ASSIGNED and sticky in prod. There is no server in
+ * - `paywall_variant` is SERVER-ASSIGNED and sticky in prod, served by
+ *   `GET /v1/paywall/variant` (E8-T4, added 2026-12-01). There is no server in
  *   mock mode, so we derive a *deterministic* variant from a hash of the subject
- *   and document that honestly: the real variant must come from E8-T4, not here.
+ *   and document that honestly. In live mode this must be replaced by the value
+ *   the API returns — the mock hash is not the same assignment the server makes.
  * - Emits `paywall_impression` exactly once on show, with the trigger + variant.
  */
 
