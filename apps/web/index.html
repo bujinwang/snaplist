@@ -56,6 +56,8 @@
       .btn-ghost { background: transparent; color: var(--ink); border-color: var(--line); }
       .btn-ghost:hover { border-color: var(--ink); }
       .cta-note { color: var(--muted); font-size: 0.9rem; }
+      .hero-time { max-width: 60ch; margin: 1.1rem 0 0; }
+      .hero-time strong { color: var(--ink); }
 
       section { padding: 40px 0; border-top: 1px solid var(--line); }
       h2 { font-size: clamp(1.5rem, 3vw, 2rem); letter-spacing: -0.02em; margin: 0 0 0.4rem; }
@@ -92,10 +94,10 @@
       /* Honest box */
       .honest { background: var(--warn-bg); border: 1px solid var(--warn-line);
         border-radius: var(--radius); padding: 22px 24px; }
-      .honest h2 { font-size: 1.3rem; }
+      .honest h3 { font-size: 1.3rem; margin: 0 0 0.4rem; }
       .honest ul { margin: 0.6rem 0 0; padding-left: 1.1rem; }
       .honest li { margin: 0.5rem 0; }
-      .honest .src { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      .src { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 0.82rem; background: #fff; border: 1px solid var(--warn-line);
         padding: 1px 6px; border-radius: 6px; }
       .honest strong { color: var(--ink); }
@@ -124,11 +126,11 @@
   <body>
     <header class="nav">
       <div class="brand">Snap<span>List</span></div>
-      <nav class="links">
+      <nav class="links" aria-label="Primary">
         <a href="#how">How it works</a>
         <a href="#honest">Honest claims</a>
         <a href="#pricing">Pricing</a>
-        <a href="EXPORT.md">Export guide</a>
+        <a href="#pack">What’s in the pack</a>
       </nav>
     </header>
 
@@ -143,14 +145,25 @@
         </p>
         <div class="cta-row">
           <!--
-            CTA targets are placeholders, set at launch (E8-T1 Stripe Checkout + the app shell).
+            CTA targets are PLACEHOLDERS, not live links. They point at the reserved
+            app.snaplist.example host, which does not serve anything yet, and are replaced at
+            launch when E8-T1 (Stripe Checkout) and the app shell exist. The copy beside them
+            says so, and the footer repeats it, so no visitor is told this button works today.
             - Primary: the app's first-run / anonymous start URL.
-            - Secondary: a Stripe Checkout session URL returned by POST /v1/billing/checkout.
+            - Secondary: the in-app plan screen. A real "subscribe" button must call
+              POST /v1/checkout (E8-T1) and redirect to the returned `checkout_url`; that route
+              currently answers 501, so the page links to /pricing rather than faking a session.
           -->
           <a class="btn btn-primary" href="https://app.snaplist.example/start">Start free — 3 items, no card</a>
           <a class="btn btn-ghost" href="https://app.snaplist.example/pricing">See plans</a>
-          <span class="cta-note">Free tier: 3 successful exports, no account required to try.</span>
+          <span class="cta-note">Free tier: 3 successful exports. The app is not live yet — these buttons are launch placeholders.</span>
         </div>
+        <p class="cta-note hero-time">
+          Our product estimate for one item is <strong>about 8.5 minutes, most of it checking, not
+          typing</strong>. That figure is an <strong>ASSUMPTION</strong> — not measured yet — and we
+          do not claim a per-item time faster than that. See
+          <a href="#honest">Honest claims</a>.
+        </p>
       </section>
 
       <!-- BEFORE / AFTER -->
@@ -158,35 +171,39 @@
         <h2>From your phone photo to a catalog-clean image</h2>
         <p class="section-sub">
           Drag the handle to compare. The asset pack removes the background, straightens the garment,
-          and evens the lighting — the parts of listing prep that eat the most time.
+          and evens the lighting — the fiddly parts of listing prep that a phone photo alone cannot fix.
         </p>
 
-        <div class="ba" id="ba">
-          <div class="ba-layer ba-before">
-            <span class="ba-tag left">Before · your photo</span>
-            <svg class="ba-svg" viewBox="0 0 100 100" aria-hidden="true">
-              <path fill="#3b3b3b" d="M30 18 L42 14 L58 14 L70 18 L82 30 L72 42 L72 86 L28 86 L28 42 L18 30 Z"/>
-            </svg>
+        <figure class="ba-figure" style="margin: 0;">
+          <div class="ba" id="ba" role="img"
+            aria-label="Illustrative before-and-after diagram: a flat-lay garment photo on the left, the same garment prettified on a clean neutral backdrop on the right.">
+            <div class="ba-layer ba-before">
+              <span class="ba-tag left">Before · your photo</span>
+              <svg class="ba-svg" viewBox="0 0 100 100" aria-hidden="true">
+                <path fill="#3b3b3b" d="M30 18 L42 14 L58 14 L70 18 L82 30 L72 42 L72 86 L28 86 L28 42 L18 30 Z"/>
+              </svg>
+            </div>
+            <div class="ba-layer ba-after" id="baAfter">
+              <span class="ba-tag right">After · prettified</span>
+              <svg class="ba-svg" viewBox="0 0 100 100" aria-hidden="true">
+                <path fill="#2b2b2b" d="M30 18 L42 14 L58 14 L70 18 L82 30 L72 42 L72 86 L28 86 L28 42 L18 30 Z"/>
+              </svg>
+            </div>
           </div>
-          <div class="ba-layer ba-after" id="baAfter">
-            <span class="ba-tag right">After · prettified</span>
-            <svg class="ba-svg" viewBox="0 0 100 100" aria-hidden="true">
-              <path fill="#2b2b2b" d="M30 18 L42 14 L58 14 L70 18 L82 30 L72 42 L72 86 L28 86 L28 42 L18 30 Z"/>
-            </svg>
-          </div>
-        </div>
-        <input
-          class="ba-slider"
-          id="baSlider"
-          type="range"
-          min="0"
-          max="100"
-          value="50"
-          aria-label="Reveal before and after"
-        />
-        <p class="ba-caption">
-          Illustrative mock — not a real photograph. Prettify output is generated per item in the app.
-        </p>
+          <input
+            class="ba-slider"
+            id="baSlider"
+            type="range"
+            min="0"
+            max="100"
+            value="50"
+            aria-label="Reveal before and after"
+            aria-describedby="ba-caption"
+          />
+          <figcaption class="ba-caption" id="ba-caption">
+            Illustrative mock — not a real photograph. Prettify output is generated per item in the app.
+          </figcaption>
+        </figure>
       </section>
 
       <!-- HOW IT WORKS -->
@@ -230,8 +247,15 @@
           traced to our own planning docs.
         </p>
         <div class="honest">
-          <h2>No “time saved” number — on purpose</h2>
+          <h3>No “time saved” number — on purpose</h3>
           <ul>
+            <li>
+              <strong>Our honest line is “about 8.5 minutes, most of it checking, not typing.”</strong>
+              That is our product estimate for one item with SnapList
+              (<span class="src">PRD §3.3</span>), and it is labelled an
+              <strong>ASSUMPTION</strong> — an arithmetic projection, not a measurement. We do not
+              claim a faster per-item time than that.
+            </li>
             <li>
               <strong>We do not publish a minutes-saved figure.</strong> Our metrics doc
               (<span class="src">docs/METRICS.md</span>) contains <em>zero measured values</em> — every
@@ -250,8 +274,8 @@
               <strong>p50 ≤ 35 s, p90 ≤ 60 s</strong> per item
               (<span class="src">METRICS.md §3.3</span>). That is a <em>chosen</em> threshold, not a
               measured result, and it deliberately <strong>excludes</strong> the time you spend
-              reviewing the suggestion. We will not subtract it from your 8 minutes to manufacture a
-              “&lt;2 min” claim.
+              reviewing the suggestion. We will not subtract it from the ~8.5 minutes to manufacture
+              a faster per-item promise — a two-minute item is a post-v1 aspiration, not a v1 claim.
             </li>
             <li>
               <strong>We never invent a detail.</strong> The copy generator will not state a brand or
@@ -265,7 +289,7 @@
       <!-- ASSET PACK -->
       <section id="pack">
         <h2>What’s in the asset pack</h2>
-        <p class="section-sub">Everything the app produces for one item, ready to hand to a marketplace.</p>
+        <p class="section-sub">What the app produces for one item, ready to hand to a marketplace. eBay gets a file; Poshmark and Vinted get copy-assist rows, not an upload.</p>
         <ul class="pack">
           <li>Prettified image(s) on a neutral backdrop</li>
           <li>Detected category, colour, material, size, condition</li>
@@ -292,7 +316,7 @@
             <div class="price">$0</div>
             <ul>
               <li>3 successful exports</li>
-              <li>No card, no account to try</li>
+              <li>No card to try</li>
               <li>Re-downloads are free</li>
               <li>Does not expire</li>
             </ul>
@@ -307,24 +331,32 @@
               <li>eBay, Poshmark &amp; Vinted export</li>
               <li>Cancel in two taps</li>
             </ul>
-            <!-- Placeholder: wire to POST /v1/billing/checkout?plan=starter (E8-T1) -->
-            <a class="btn btn-primary" href="https://app.snaplist.example/checkout?plan=starter">Choose Starter</a>
+            <!--
+              PLACEHOLDER, not a live checkout. A real subscribe button calls
+              POST /v1/checkout with {"plan":"starter","success_url","cancel_url"} and redirects to
+              the returned checkout_url (E8-T1). That route answers 501 until Stripe is configured,
+              so this links to the in-app plan screen instead of inventing a session URL.
+            -->
+            <a class="btn btn-primary" href="https://app.snaplist.example/pricing?plan=starter"
+              >Choose Starter <span class="pill">launch placeholder</span></a>
           </div>
           <div class="plan">
             <h3>Pro</h3>
             <div class="price">$49<small>/mo</small></div>
             <ul>
               <li>400 items per month</li>
-              <li>On-model renders (E4)</li>
+              <li>On-model renders (Pro)</li>
               <li>Everything in Starter</li>
               <li>Cancel any time</li>
             </ul>
-            <!-- Placeholder: wire to POST /v1/billing/checkout?plan=pro (E8-T1) -->
-            <a class="btn btn-primary" href="https://app.snaplist.example/checkout?plan=pro">Choose Pro</a>
+            <!-- PLACEHOLDER: same E8-T1 wiring as Starter, with {"plan":"pro"}. -->
+            <a class="btn btn-primary" href="https://app.snaplist.example/pricing?plan=pro"
+              >Choose Pro <span class="pill">launch placeholder</span></a>
           </div>
         </div>
         <p class="ba-caption" style="margin-top: 16px;">
-          Stripe Checkout hosts the payment form; card details never reach our servers.
+          Buttons above are launch placeholders and do not take payment today. When billing ships,
+          Stripe Checkout will host the payment form; card details never reach our servers.
         </p>
       </section>
     </main>
@@ -336,9 +368,14 @@
         <span class="pill">Poshmark / Vinted: copy-assist</span>
       </p>
       <p>
-        Read the plain-language export steps in <a href="EXPORT.md">EXPORT.md</a>, and the
-        honest metric definitions in <a href="METRICS.md">METRICS.md</a>.
         We do not list on your behalf and do not set your price — v1 ships an export you upload.
+        The plain-language export steps live in <span class="src">docs/EXPORT.md</span> and the
+        honest metric definitions in <span class="src">docs/METRICS.md</span>; neither is served
+        on this site yet.
+      </p>
+      <p>
+        This is a pre-launch page. App and checkout links point at
+        <span class="src">app.snaplist.example</span> placeholders and do not take payment.
       </p>
     </footer>
 

@@ -471,3 +471,12 @@ regression, and do not use them as a cache key.
    paywall variant are live-wired (unit-tested against the real server shapes; not run against a
    started server). Live client latencies are measured. Still deferred: SQLite (not needed).
 10. Next: run `npx expo start` on a real device (the one thing E6-T2 could not verify).
+
+## Correction — 2026-12-02: test counts in the dated blocks above
+
+> The verification counts above are snapshots from the dates they name; the suite has grown with
+> later merges. On current `origin/master` (`cf89803`), `cd apps/mobile && node --test
+> test/*.test.mjs` reports **154 tests / 154 pass / 0 fail**, and `npx tsc --noEmit` exits 0. The
+> older figures in this document are the 89-test count in the `item_id` fix, the 103-test E6-T2
+> block, and the 113-test E6-T4 block; none of those behavioural claims is retracted. The current
+> suite spans 11 `test/*.test.mjs` files.
