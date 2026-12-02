@@ -40,6 +40,7 @@ import { uuidv4 } from "../lib/uuid";
 import { configureAnalytics } from "../lib/analytics";
 import { configureApiAuth } from "../lib/api";
 import {
+  peekLocalSubject,
   rememberLocalSubject,
   resolveLocalSubject,
   saveSubject,
@@ -123,6 +124,25 @@ async function resolveIdentity(client: SupabaseClient | null): Promise<ResolvedI
         };
       }
 
+      // No live session, but this install may still have a durable identity: the previous
+      // launch's session expired or was revoked (refresh token expired, or the anonymous user
+      // was cleaned up server-side). Minting a NEW anonymous user here would give the seller a
+      // new item list and a new quota, and `persist` would overwrite the stored id — the exact
+      // "new identity every launch" bug this ticket fixes, just on a different trigger. Continue
+      // as the stored seller; the first `/v1` call from `local_dev` resolves by user id, and a
+      // deployment with real JWT auth re-establishes the session on the next successful sign-in.
+      const stored = await peekLocalSubject(supabaseSessionStorage);
+      if (stored) {
+        return {
+          subject: subjectFor(stored.userId, stored.isAnonymous),
+          userId: stored.userId,
+          isAnon: stored.isAnonymous,
+          persist: null,
+        };
+      }
+
+      // A genuine first launch against a reachable server: create the real `auth.users` row
+      // ADR-003 wants, so items and quota belong to it from the first photo.
       const anon = await client.auth.signInAnonymously();
       if (anon.data.user && !anon.error) {
         const anonUser = anon.data.user;

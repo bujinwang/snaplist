@@ -170,6 +170,24 @@ async function resolveOnce(
 }
 
 /**
+ * Reads the stored identity WITHOUT generating one, for the launch path to ask "has this install
+ * ever had an identity?" before deciding whether minting a new anonymous user is safe.
+ *
+ * `resolveLocalSubject` cannot answer that question: it generates on a miss, and a caller that
+ * only wanted to look would silently create the id it was checking for. Returns null on absent /
+ * corrupt / wrong-version bytes, the same degradation as `parseStoredSubject`. Never throws.
+ */
+export async function peekLocalSubject(
+  store: SessionKeyValueStore,
+): Promise<Omit<LocalSubject, "source"> | null> {
+  try {
+    return parseStoredSubject(await store.getItem(ANONYMOUS_SUBJECT_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolves the local fallback identity for this install: the stored one when there is a valid
  * document, otherwise a freshly generated anonymous id which is written back before returning.
  *

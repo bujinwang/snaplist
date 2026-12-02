@@ -523,3 +523,59 @@ test("without_an_adapter_supabase_js_loses_the_session", { timeout: TIMEOUT }, a
     client.auth.stopAutoRefresh();
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// peekLocalSubject — the launch path's "does this install already have an identity?" probe
+//
+// resolveIdentity uses this to decide whether minting a new anonymous user is safe. If the probe
+// generated on a miss, or reported a corrupt document as valid, the launch path would either
+// create the id it was checking for or adopt bytes it cannot trust.
+// ---------------------------------------------------------------------------------------------
+
+test("peek_returns_the_stored_identity_without_generating", { timeout: TIMEOUT }, async () => {
+  const storage = freshStorage();
+  state.map.set(KEY, JSON.stringify({ version: 1, user_id: UUID_A, is_anonymous: false }));
+
+  const peeked = await storage.peekLocalSubject(storage.supabaseSessionStorage);
+
+  assert.deepEqual(peeked, { userId: UUID_A, isAnonymous: false });
+  // A peek must not write: a launch that is only asking a question must not mint an id.
+  assert.equal(
+    state.calls.some((c) => c[0] === "setItem"),
+    false,
+    "peek must not write a generated identity",
+  );
+});
+
+test("peek_returns_null_on_an_empty_device", { timeout: TIMEOUT }, async () => {
+  const storage = freshStorage();
+  assert.equal(await storage.peekLocalSubject(storage.supabaseSessionStorage), null);
+  assert.equal(
+    state.calls.some((c) => c[0] === "setItem"),
+    false,
+    "an empty device must stay empty after a peek",
+  );
+});
+
+test("peek_rejects_corrupt_wrong_version_and_non_uuid_bytes", { timeout: TIMEOUT }, async () => {
+  for (const raw of [
+    "not json at all",
+    JSON.stringify({ version: 2, user_id: UUID_A, is_anonymous: true }),
+    JSON.stringify({ version: 1, user_id: "not-a-uuid", is_anonymous: true }),
+    JSON.stringify({ version: 1, is_anonymous: true }),
+  ]) {
+    const storage = freshStorage();
+    state.map.set(KEY, raw);
+    assert.equal(
+      await storage.peekLocalSubject(storage.supabaseSessionStorage),
+      null,
+      `corrupt bytes must read as "no identity": ${raw}`,
+    );
+  }
+});
+
+test("peek_never_throws_when_the_store_throws", { timeout: TIMEOUT }, async () => {
+  const storage = freshStorage();
+  state.mode = "throwRead";
+  assert.equal(await storage.peekLocalSubject(storage.supabaseSessionStorage), null);
+});

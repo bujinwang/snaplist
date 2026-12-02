@@ -43,11 +43,21 @@ Scope rule: stay in `apps/mobile/`. Reads `packages/shared` vocabulary and the A
   is explicit sign-out, and keeping the seller's unexported photos is the E6-T5 DoD. Re-keying
   would need a migration and a contract change for a case outside v1's threat model. Rationale
   is recorded at the top of `src/offline/storage.ts`. No existing drafts are orphaned.
-- **Tests.** `test/session-storage.test.mjs` (18 cases) runs the real compiled module against a
+- **Tests.** `test/session-storage.test.mjs` (22 cases) runs the real compiled module against a
   storage double: stored-not-regenerated, exactly-one-on-first-launch, corrupt/absent degrades
-  to a fresh id, read/write failures never reject, identification keeps the id, plus the real
+  to a fresh id, read/write failures never reject, identification keeps the id, the read-only
+  `peekLocalSubject` probe (never generates, never writes, null on corrupt), plus the real
   `@supabase/supabase-js` restoring a session *with* the adapter and losing it *without*.
   `test/static-guards.test.mjs` pins the static AsyncStorage import and the `storage:` option.
+- **Second launch-path bug, found in review (2026-12-01).** The first cut called
+  `signInAnonymously()` whenever `getSession()` returned null — but that is also what an
+  *expired or revoked* session looks like on a live relaunch, not just a first launch. It would
+  mint a new anonymous user and `persist` would overwrite the stored id: the same "new identity,
+  new items, new quota" failure the ticket exists to remove, on a different trigger. The launch
+  path now asks `peekLocalSubject` (a read-only probe) whether this install already has an
+  identity, and continues as that seller instead of minting one. `signInAnonymously()` runs only
+  when the probe finds nothing — a genuine first launch. Pinned by the four `peek_*` tests,
+  proven red by mutating the probe to return a fabricated id (4 failures), then restored.
 - **Unverified.** Device-level force-quit (no emulator here) — the persistence *logic* is
   proven, not the OS flush. `npx expo export` could not run in this worktree because its
   `@babel/runtime` symlink points at a path outside the worktree (pre-existing environment
