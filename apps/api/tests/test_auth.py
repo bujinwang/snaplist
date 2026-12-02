@@ -320,6 +320,48 @@ def test_hs256_without_a_secret_is_401_not_accepted() -> None:
     assert excinfo.value.status_code == 401
 
 
+def test_a_token_without_a_kid_is_rejected() -> None:
+    """A token whose header omits `kid` must not be matched against every key in the set."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    from apps.api import errors
+    from apps.api.auth import verify_jwt
+
+    key, jwk = _es256_keypair()
+    # Header deliberately has no `kid` at all (not an empty one).
+    header = _b64u(json.dumps({"alg": "ES256", "typ": "JWT"}).encode())
+    payload = _b64u(json.dumps({"sub": str(USER), "exp": int(time.time()) + 3600}).encode())
+    der = key.sign(f"{header}.{payload}".encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    token = f"{header}.{payload}.{_b64u(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}"
+
+    with pytest.raises(errors.ApiError) as excinfo:
+        verify_jwt(token, jwks={"keys": [jwk]})
+    assert excinfo.value.status_code == 401
+    assert "kid" in excinfo.value.message.lower()
+
+
+def test_a_bad_candidate_key_is_skipped_not_fatal() -> None:
+    """One unusable JWKS entry must not abort verification a later valid entry can satisfy."""
+    from apps.api.auth import verify_jwt
+
+    key, jwk = _es256_keypair()
+    # Same kid as the real key, but an RSA-shaped body for an ES256 token: unusable.
+    broken = {"kty": "RSA", "kid": jwk["kid"], "n": "AQAB", "e": "AQAB"}
+    claims = verify_jwt(_es256_token(key), jwks={"keys": [broken, jwk]})
+    assert claims["sub"] == str(USER)
+
+
+def test_jwks_fetch_refuses_cleartext_http() -> None:
+    """The JWKS is the trust root; a plaintext URL is refused, not silently fetched."""
+    from apps.api.auth import _http_get_json
+
+    with pytest.raises(ValueError, match="https"):
+        _http_get_json("http://example.test/jwks.json")
+
+
 def test_jwks_url_mode_verifies_es256_end_to_end() -> None:
     """A JWKS-configured app accepts an ES256 token, using an injected document (no network)."""
     from apps.api import auth as auth_module
