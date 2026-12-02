@@ -65,7 +65,10 @@ def test_public_signatures_are_stable() -> None:
     expected = {
         segment: ["image", "backend"],
         matte: ["image", "mask_png"],
-        rectify: ["image", "alpha_png", "category"],
+        # `contact_shadow` joined the frozen list with E2-T1: a keyword-only, default-`True`
+        # switch, so every existing caller compiles and behaves as before (the shadow is the new
+        # default) and an evaluator/test can subtract it exactly. Same pattern as `protect`.
+        rectify: ["image", "alpha_png", "category", "contact_shadow"],
         # `protect` joined the frozen list with E2-T2: it is a default-`None` keyword, so
         # every existing caller compiles and behaves exactly as before, and the entry here is
         # the acknowledgement that the contract gained an optional input — not a silent change.
@@ -79,6 +82,9 @@ def test_public_signatures_are_stable() -> None:
 
     signature = inspect.signature(prettify)
     assert signature.parameters["protect"].default is None, "protect must stay optional"
+    assert inspect.signature(rectify).parameters["contact_shadow"].default is True, (
+        "contact_shadow must stay enabled by default"
+    )
 
 
 def test_vton_is_documented_as_single_owner_file() -> None:
