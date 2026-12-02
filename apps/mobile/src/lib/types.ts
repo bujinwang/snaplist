@@ -196,6 +196,11 @@ export interface DraftItem {
   attrs_latency_ms: number;
   on_model_state: OnModelState;
   on_model_urls: string[];
+  /**
+   * Seller-facing reason the last on-model request did not start (E6-T4 follow-up). A plain
+   * sentence from `lib/onModel.ts` — never a `reason_code`, never a server/provider name.
+   */
+  on_model_error?: string;
   vton_status: JobState;
   vton_reason_code?: ReasonCode;
   created_at: string;

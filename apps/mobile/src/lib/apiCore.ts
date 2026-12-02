@@ -129,6 +129,20 @@ export interface ExportBatchResponse {
   warnings: string[];
 }
 
+/**
+ * `POST /v1/items/{id}/on-model` (E6-T4 follow-up).
+ *
+ * The route has no `response_model` in `apps/api/routers/items.py`: today it always raises —
+ * 402 `plan_required` for a non-Pro caller and 501 `not_implemented` for a Pro caller. A 2xx
+ * is therefore a future, accepted-enqueue shape; the fields below mirror what a queue enqueue
+ * (the sibling `/rerender` route) returns, all optional so an empty 2xx body still parses.
+ */
+export interface OnModelResponse {
+  item_id?: string;
+  job_id?: string;
+  state?: string | null;
+}
+
 /** The sticky, server-assigned A/B variant (ADR-005 §2, `GET /v1/paywall/variant`). */
 export type PaywallVariantWire = "a" | "b" | "c";
 
@@ -410,6 +424,12 @@ export interface ApiClient {
   ): Promise<ItemAttributes>;
   getUsage(): Promise<UsageResponse>;
   /**
+   * `POST /v1/items/{id}/on-model`. Deliberately a real request in live mode: the server's 402
+   * (plan) / 501 (not implemented) is the honest answer, and the client must not simulate a
+   * render it did not get. No `Idempotency-Key` — the route does not accept one.
+   */
+  requestOnModel(itemId: string): Promise<OnModelResponse>;
+  /**
    * `POST /v1/exports`. A 200 is a file (possibly partial); an all-refused batch is a 422, so a
    * resolved promise here always carries at least one exported row.
    */
@@ -491,6 +511,13 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
 
     getUsage() {
       return call<UsageResponse>("GET", "/v1/usage");
+    },
+
+    requestOnModel(itemId) {
+      return call<OnModelResponse>(
+        "POST",
+        `/v1/items/${encodeURIComponent(itemId)}/on-model`,
+      );
     },
 
     createExport(input) {

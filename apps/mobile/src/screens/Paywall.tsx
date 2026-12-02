@@ -3,8 +3,12 @@
  * `export_limit` triggers.
  *
  * Hard rules honoured here:
- * - The paywall states the plan AND the limit in the seller's own words; it never
- *   claims a feature the API would 402 on. (For v1, Pro = 400 items/month.)
+ * - The paywall states the plan AND the limit from the caller's own `quota` (the 402's
+ *   `details` or `GET /v1/usage`), never a hardcoded "3 free items" or a Pro number. If the
+ *   server did not send details, the copy names no number at all.
+ * - In live mode there is no checkout yet: the Upgrade affordance is disabled and says so,
+ *   and `DraftsProvider.upgradeToPro` refuses to grant Pro locally. Mock mode keeps the demo
+ *   funnel.
  * - `paywall_variant` is SERVER-ASSIGNED and sticky in prod, served by
  *   `GET /v1/paywall/variant` (E8-T4). In live mode (`API_BASE` set) the variant is
  *   read from that route with the normal auth header, and `paywall_impression` carries
@@ -16,14 +20,13 @@
  * What a failed live read does (and does not do)
  * ----------------------------------------------
  * The read is one attempt, fired when the card is shown. If it fails, the card still
- * renders and Upgrade still works — the paywall must never be blocked by analytics.
- * What we do NOT do is invent a variant for the event: `paywall_impression` is skipped
- * for that show, because an impression attributed to a variant the server did not assign
- * corrupts the A/B comparison the event exists for (ADR-005 §2). A missing impression
- * undercounts honestly; a wrong one lies. The value passed to `onUpgrade` falls back to
- * the same deterministic hash used in mock mode, and that is inert in live mode because
- * `subscription_started` is written server-side from the Stripe webhook, never by this
- * client (`DraftsProvider.upgradeToPro` only emits it when `hasApi` is false).
+ * renders — the paywall must never be blocked by analytics. What we do NOT do is invent a
+ * variant for the event: `paywall_impression` is skipped for that show, because an impression
+ * attributed to a variant the server did not assign corrupts the A/B comparison the event
+ * exists for (ADR-005 §2). A missing impression undercounts honestly; a wrong one lies. The
+ * value passed to `onUpgrade` falls back to the same deterministic hash used in mock mode,
+ * and that is inert in live mode because Upgrade is disabled there and `subscription_started`
+ * is written server-side from the Stripe webhook, never by this client.
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -35,31 +38,19 @@ import { hasApi } from "../lib/env";
 import { api } from "../lib/api";
 import { readPaywallVariant } from "../lib/exportFlow";
 import { PaywallTrigger, PaywallVariant, track } from "../lib/analytics";
+import { paywallCopy, type QuotaInfo } from "../lib/quota";
 
 interface PaywallCardProps {
   trigger: PaywallTrigger;
   planOffered?: "starter" | "pro";
+  /** The caller's own plan/limit, from the 402 details or `GET /v1/usage`. */
+  quota?: QuotaInfo | null;
   onUpgrade: (variant: PaywallVariant) => void;
   onDismiss?: () => void;
 }
 
-const COPY: Record<PaywallTrigger, { title: string; body: string }> = {
-  upload_4th: {
-    title: "You've shot your 3 free items",
-    body: "SnapList Pro gives you 400 items a month — shoot your whole rack, not just a sample. Upgrade to keep capturing.",
-  },
-  on_model: {
-    title: "On-model is a Pro feature",
-    body: "SnapList Pro (400 items/month) puts this item on a model so buyers can see the fit. Upgrade to try it.",
-  },
-  export_limit: {
-    title: "You've hit your free export limit",
-    body: "SnapList Pro (400 items/month) lets you export your whole closet to every marketplace. Upgrade to keep exporting.",
-  },
-};
-
 export function PaywallCard(props: PaywallCardProps): JSX.Element {
-  const { trigger, planOffered = "pro", onUpgrade, onDismiss } = props;
+  const { trigger, planOffered = "pro", quota = null, onUpgrade, onDismiss } = props;
   const auth = useAuth();
 
   // Mock-mode variant: deterministic from the subject. Documented as mock-only; in live
@@ -117,21 +108,28 @@ export function PaywallCard(props: PaywallCardProps): JSX.Element {
   // writes `subscription_started` there.
   const variant: PaywallVariant = serverVariant ?? mockVariant;
 
-  const copy = COPY[trigger];
+  // The numbers come from the caller's own quota; with none, `paywallCopy` prints no digits.
+  const copy = paywallCopy(trigger, quota, hasApi);
 
   return (
     <View style={styles.card}>
       <Text style={styles.kicker}>Snaplist Pro</Text>
       <Text style={styles.title}>{copy.title}</Text>
       <Text style={styles.body}>{copy.body}</Text>
-      <Text style={styles.plan}>
-        Pro · 400 items/month · $49/mo
-      </Text>
+      {copy.planLine ? <Text style={styles.plan}>{copy.planLine}</Text> : null}
       <Pressable
-        style={({ pressed }) => [styles.upgrade, pressed && styles.pressed]}
-        onPress={() => onUpgrade(variant)}
+        style={({ pressed }) => [
+          styles.upgrade,
+          !copy.upgradeEnabled && styles.upgradeDisabled,
+          pressed && copy.upgradeEnabled && styles.pressed,
+        ]}
+        disabled={!copy.upgradeEnabled}
+        accessibilityState={{ disabled: !copy.upgradeEnabled }}
+        onPress={() => {
+          if (copy.upgradeEnabled) onUpgrade(variant);
+        }}
       >
-        <Text style={styles.upgradeText}>Upgrade to Pro</Text>
+        <Text style={styles.upgradeText}>{copy.upgradeLabel}</Text>
       </Pressable>
       {onDismiss ? (
         <Pressable style={styles.dismiss} onPress={onDismiss}>
@@ -182,6 +180,9 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.85,
+  },
+  upgradeDisabled: {
+    backgroundColor: "#BDBDBD",
   },
   upgradeText: {
     color: "#151515",

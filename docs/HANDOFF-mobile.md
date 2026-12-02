@@ -194,9 +194,11 @@ committed config. Nothing in `metro.config.js` was committed.
   **one-time consent gate that quotes `docs/templates/consent-copy.md` v1.0 verbatim** (the vton
   request cannot be made until acknowledged), a model-card picker, and a slot showing
   not_requested / rendering / ready. It is its own route, so it **never blocks review** (ADR-004).
-- **Export**: marketplace picker (eBay / Poshmark / Vinted / copy), CSV row preview, and a
-  copy/share action. Emits `export_clicked` (`export_latency_ms`) and `export_delivered`
-  (`bytes`, `delivery_latency_ms`). Free tier is capped at 3 exports, then `export_limit` paywall.
+- **Export**: marketplace picker (eBay / Poshmark / Vinted / copy), CSV row preview, and a real
+  share/copy action (`Share.share` on native, guarded clipboard on web — see the honesty batch
+  below). Emits `export_clicked` (`export_latency_ms`) on the attempt and `export_delivered`
+  (`bytes`, `delivery_latency_ms`) only after the seller actually receives the file. Free tier
+  is capped at 3 exports in mock mode, then `export_limit` paywall.
   `export_latency_ms` is already a real client measurement on both paths: `Export.tsx` starts a
   clock on tap and stops it after `buildCsvPreview`, before the event is emitted (the preview is
   built from the draft already in memory; no fetch is involved). It was left unchanged.
@@ -273,6 +275,63 @@ that (a) made the computed interval `0` and (b) copied the discovery wait into `
 failed tests; restored each time. Not verified: no live server here, so values from a real round
 trip are unproven — the pure timing logic is proven, not an actual network measurement.
 `expo export` cannot run in a worktree; it remains a manual release gate.
+
+### Honesty + recovery batch (2026-12-02)
+
+Seven confirmed defects fixed; mock mode's behaviour is unchanged except where a fix explicitly
+targets it (none do — every live-only branch is gated on `hasApi`).
+
+1. **Export no longer claims a file the seller cannot take.** The live path rendered the server
+   CSV and set `copied` with no clipboard/file write. Delivery is now an injectable
+   `CsvDelivery` (`lib/delivery.ts`): native uses React Native's built-in
+   `Share.share({message, title})` (no new dependency), web uses guarded
+   `navigator.clipboard.writeText` with the CSV still on screen. `export_delivered` fires only
+   after the share resolves `sharedAction` or the clipboard write succeeds; a dismissed share or
+   refused clipboard emits `export_clicked` alone and says nothing was saved (`export_clicked`
+   is still the attempt, CONTRACTS §7). The button reads "Shared / copied" only then; the CSV
+   heading is "CSV from the server" when it was not handed over. Mock mode still simulates.
+2. **Analytics no longer drops non-2xx silently.** `analytics.ts` inspects `response.ok` and
+   `console.warn`s the status plus a ≤200-char body snippet for a 401/404/422/429. It still
+   never throws. Pinned by a fake fetch returning 401 and 422.
+3. **Live Upgrade / on-model are honest.** `upgradeToPro` returns early in live mode (no
+   checkout exists) and the paywall's Upgrade button is disabled with "Subscriptions aren't live
+   yet"; the impression still fires. `requestOnModel` in live mode calls the real
+   `POST /v1/items/{id}/on-model` (`apiCore.requestOnModel`); 501/402 map to a seller-facing
+   "On-model rendering is not available yet. Nothing was charged." (no `reason_code`) and the
+   slot returns to `not_requested`. `visibleOnModelState` refuses to paint `ready` for a
+   `mock://` URL in live mode even on a draft persisted by the old simulation.
+4. **A `done` job's AssetPack GET is no longer terminal.** `fetchAssetPackWithRetry` tries three
+   times with backoff; if it still fails the draft stays `running` + `last_error`
+   (`withItemFetchPending`) with its server ids and `upload_state: "uploaded"`, so the existing
+   mount/reconnect resume re-polls the already-`done` job. `retryDraft` cannot mint a new item
+   for a non-`failed` draft, so no second quota unit. A genuine `job.state === "failed"` still
+   retries as a new item + key.
+5. **Reconnect skips terminal failures.** `setOnline(true)` uses
+   `shouldResumeOnReconnect` → `nextLiveStep`, which is `"none"` for `failed`; mock mode keeps
+   retrying its simulated failures.
+6. **Plan/limit/used are propagated, not hardcoded.** `lib/quota.ts` parses the 402's
+   `{plan, limit, used}` and `GET /v1/usage` into one `QuotaInfo`; the provider stores it from
+   usage and from a create 402, and the export screen from an export 402. Paywall copy renders
+   those numbers ("Starter plan · 100 of 100 items used this month") and, with no server
+   details, prints no digits at all. The literal "3 free items" / "400 items/$49" lines are
+   gone from the copy. No string is built from a `reason_code`.
+7. **Draft-load race closed.** The load effect commits
+   `mergeLoadedDrafts(itemsRef.current, loaded)` (in-memory wins by `item_id`, persisted rows
+   follow), so a capture committed while `loadDraftItems()` is in flight is not overwritten.
+
+New tests: `test/quota-copy.test.mjs` and `test/on-model-live.test.mjs`; the export,
+analytics-auth and live-reconcile suites gained delivery, non-2xx, resumable-fetch, reconnect
+and merge cases. Full suite: **187 pass**, `tsc --noEmit` clean.
+
+Mutation proofs (restored afterwards): (a) removing the delivery-status guard made both
+cancelled/failed delivery tests red (`export_delivered` emitted anyway); (b) making
+`withItemFetchPending` return `status: "failed"` made the "exhausted GET stays resumable" test
+red (Retry then minted a new item).
+
+**Not verified:** no device/simulator, so `Share.share`/`navigator.clipboard` behaviour on a
+real OS is unproven (the decision logic is pinned through the injectable interface); no live
+API was started, so the 402/501/usage round trips are tested against mirrored shapes, not a
+running server. `expo export` cannot run in a worktree (pre-existing environment issue).
 
 ## E6-T5 — Local drafts + offline queue
 
@@ -388,8 +447,12 @@ regression, and do not use them as a cache key.
   `lint_ts` before `test_js` builds `packages/shared/dist` and `dist/` is gitignored.
 - **`paywall_variant` is now read from the server** in live mode (`GET /v1/paywall/variant`); the
   deterministic subject hash is mock-mode only (see E6-T4 "Live wiring").
-- **On-model renders are mock**: `requestOnModel` only flips local state. Real renders are BLOCKED
-  on `FASHN_API_KEY` / `MODAL_TOKEN` — see `packages/vision/BLOCKED.md`.
+- **On-model renders are still blocked**, but are no longer faked in live mode: `requestOnModel`
+  calls the real `POST /v1/items/{id}/on-model`, which answers 402 (plan) / 501 (not
+  implemented) today, and the screen surfaces that honestly. Mock mode still simulates. Real
+  renders are BLOCKED on `FASHN_API_KEY` / `MODAL_TOKEN` — see `packages/vision/BLOCKED.md`.
+- **Subscriptions are not live.** Live mode shows a disabled "Subscriptions aren't live yet"
+  Upgrade button and never grants Pro locally; the mock-mode funnel is unchanged.
 
 ## 10-line summary
 

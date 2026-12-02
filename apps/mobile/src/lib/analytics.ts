@@ -140,11 +140,26 @@ async function send(event: AnalyticsEvent): Promise<void> {
     // The events route is authenticated like every other /v1 route: without these headers the
     // API answers 401 and the event is lost. The event payload itself is unchanged.
     const auth = await getApiAuthHeaders();
-    await fetch(joinApiUrl(config.apiBase, "/v1/events"), {
+    const response = await fetch(joinApiUrl(config.apiBase, "/v1/events"), {
       method: "POST",
       headers: { "content-type": "application/json", ...auth },
       body: JSON.stringify(event),
     });
+    if (!response.ok) {
+      // A 401/404/422/429 used to vanish here: `fetch` resolves for non-2xx, and nothing read
+      // the status. Keep the event in the logs with enough detail to see WHY it was rejected
+      // (a short body snippet names the failing field or auth rule), but never throw.
+      let snippet = "";
+      try {
+        snippet = (await response.text()).trim().slice(0, 200);
+      } catch {
+        // A body that cannot be read is not worth a second failure.
+      }
+      console.warn(
+        `analytics: send rejected with HTTP ${response.status} for ${event.event}` +
+          (snippet ? ` — ${snippet}` : ""),
+      );
+    }
   } catch (err) {
     // Analytics must never break the UX. Log and move on.
     console.warn("analytics: send failed", err);
