@@ -31,6 +31,7 @@ import {
   newItemId,
   simulateJob,
   simulateVtonFail,
+  type DraftCaptureSeed,
 } from "../lib/mockData";
 import { loadDraftItems, saveDraftItems } from "./storage";
 import { track } from "../lib/analytics";
@@ -42,15 +43,10 @@ import {
   type AssetPackResponse,
   type JobResponse,
 } from "../lib/apiCore";
-import { ensureFixtureSourceUri } from "../lib/fixture";
-import {
-  FIXTURE_BYTE_SIZE,
-  FIXTURE_CONTENT_TYPE,
-  FIXTURE_FILENAME,
-  FIXTURE_SHA256,
-} from "../lib/fixture";
+import { prepareCapturedPhoto } from "../lib/capturePhoto";
 import {
   capColors,
+  createInputFor,
   errorMessage,
   idempotencyKeyFor,
   eventItemId,
@@ -84,7 +80,21 @@ interface DraftsState {
   online: boolean;
   /** When true, the NEXT attribute PATCH fails (rollback demo, E6-T3). */
   simulatePatchFailure: boolean;
-  capture: (mode: "single" | "batch", batchIndex?: number) => Promise<CaptureResult>;
+  /**
+   * Enqueue one capture.
+   *
+   * `cameraUri` is the URI `takePictureAsync` returned for a REAL capture (E6-T2). It is
+   * `undefined` on the mock path, which keeps the pre-E6-T2 behaviour byte for byte. When it
+   * is present the provider persists the photo and computes its description BEFORE committing
+   * the draft — so the draft never points at a file that was not durably written, and a
+   * force-quit between the shutter and the upload leaves a resumable draft, not a lost photo.
+   * A capture that cannot be persisted throws and enqueues nothing.
+   */
+  capture: (
+    mode: "single" | "batch",
+    batchIndex?: number,
+    cameraUri?: string,
+  ) => Promise<CaptureResult>;
   retry: (itemId: string) => void;
   patchAttributes: (
     itemId: string,
@@ -210,16 +220,22 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
           last_error: undefined,
         }));
 
-        try {
-          const created = await api.createItem(
-            {
-              filename: FIXTURE_FILENAME,
-              content_type: FIXTURE_CONTENT_TYPE,
-              byte_size: FIXTURE_BYTE_SIZE,
-              source_sha256: FIXTURE_SHA256,
-            },
-            key,
+        // The create describes THIS draft's captured bytes. A draft with no photo metadata
+        // (persisted before E6-T2, or a mock capture resumed in live mode) fails here instead
+        // of silently uploading the retired 8x8 fixture.
+        const input = createInputFor(draft);
+        if (!input) {
+          updateItem(itemId, (it) =>
+            withCreateFailure(
+              it,
+              "This draft has no captured photo to describe; retake it.",
+            ),
           );
+          return "failed";
+        }
+
+        try {
+          const created = await api.createItem(input, key);
 
           updateItem(itemId, (it) => reconcileCreate(it, created));
           if (created.upload_url) {
@@ -282,17 +298,22 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
         return false;
       }
 
-      let sourceUri: string;
-      try {
-        sourceUri = await ensureFixtureSourceUri();
-        updateItem(itemId, (it) => ({ ...it, source_uri: sourceUri }));
-      } catch (err) {
-        updateItem(itemId, (it) => withUploadFailure(it, errorMessage(err)));
+      // The URI and its description were persisted at capture time, so a resume after a
+      // force-quit uploads the same bytes the create described. A draft without them cannot
+      // be uploaded honestly — fail it, keep the row, let Retry or a fresh capture fix it.
+      const sourceUri = draft.source_uri;
+      if (!sourceUri || !draft.photo_content_type) {
+        updateItem(itemId, (it) =>
+          withUploadFailure(
+            it,
+            "This draft has no staged photo; retake it to upload real bytes.",
+          ),
+        );
         return false;
       }
 
       try {
-        await uploadSource(uploadUrl, sourceUri, FIXTURE_CONTENT_TYPE);
+        await uploadSource(uploadUrl, sourceUri, draft.photo_content_type);
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
           // The worker already processed this photo; polling will pick it up.
@@ -434,15 +455,43 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
   );
 
   // ---- capture --------------------------------------------------------------
+  /**
+   * Enqueue one capture.
+   *
+   * `cameraUri` is a real `takePictureAsync` result (E6-T2), or `undefined` for the mock path.
+   * For a real capture the photo is persisted and described FIRST; only then is the draft
+   * committed. That ordering is the E6-T5 invariant: a force-quit after the copy leaves a
+   * photo on disk and a resumable draft, and a copy that fails leaves neither — never a draft
+   * pointing at a file that is not there. (The window between the copy and the commit can
+   * strand one unreferenced file on disk; it is never a lost draft, and a retake reuses the
+   * same `<item_id>` path.) The draft is always committed BEFORE any network call, so the
+   * photo description and its idempotency key survive a crash mid-create.
+   */
   const capture = useCallback(
-    async (mode: "single" | "batch", batchIndex?: number): Promise<CaptureResult> => {
+    async (
+      mode: "single" | "batch",
+      batchIndex?: number,
+      cameraUri?: string,
+    ): Promise<CaptureResult> => {
       const id = newItemId();
 
+      // Mock mode keeps the demo colours; a real capture records where its bytes live and
+      // what they are, so the live create never has to guess (and never sends the fixture).
+      let seed: DraftCaptureSeed = {};
+      if (cameraUri) {
+        const descriptor = await prepareCapturedPhoto(cameraUri, id);
+        seed = {
+          capture_source: "camera",
+          source_uri: descriptor.uri,
+          photo_content_type: descriptor.content_type,
+          photo_byte_size: descriptor.byte_size,
+          photo_sha256: descriptor.source_sha256,
+          photo_filename: descriptor.filename,
+        };
+      }
+
       if (hasApi) {
-        // Persist BEFORE the network call: the photo and its idempotency key must survive a
-        // crash between the tap and the response. The server is the quota authority, so the
-        // mock free-tier counter below is not consulted in live mode.
-        const item = createDraftItem(mode, batchIndex, id);
+        const item = createDraftItem(mode, batchIndex, id, seed);
         commit([item, ...itemsRef.current]);
         if (!onlineRef.current) return { quotaExceeded: false, itemId: id };
 
@@ -467,13 +516,13 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
       if (!isPro && completedCount >= MOCK_FREE_TIER_ITEM_LIMIT) {
         // Hard wall interacts with the draft, NOT the camera: the photo is saved.
-        const item = createDraftItem(mode, batchIndex, id);
+        const item = createDraftItem(mode, batchIndex, id, seed);
         item.blocked_by_quota = true;
         commit([item, ...itemsRef.current]);
         return { quotaExceeded: true, itemId: id };
       }
 
-      const item = createDraftItem(mode, batchIndex, id);
+      const item = createDraftItem(mode, batchIndex, id, seed);
       commit([item, ...itemsRef.current]);
       if (onlineRef.current) void runMockPipeline(id);
       return { quotaExceeded: false, itemId: id };

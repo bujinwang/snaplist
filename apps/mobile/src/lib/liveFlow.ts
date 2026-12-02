@@ -21,6 +21,7 @@ import {
   IDEMPOTENCY_KEY_MAX_LENGTH,
   IDEMPOTENCY_KEY_MIN_LENGTH,
   isValidIdempotencyKey,
+  type CreateItemInput,
   type JobResponse,
 } from "./apiCore";
 import { DraftItem, ItemAttributes, ReasonCode } from "./types";
@@ -52,6 +53,33 @@ export function idempotencyKeyFor(draft: Pick<DraftItem, "idempotency_key">): st
     generated = uuidv4();
   }
   return generated;
+}
+
+/**
+ * The `POST /v1/items` body for a draft (E6-T2).
+ *
+ * Before E6-T2 this was four constants describing a committed 8x8 fixture, so every live
+ * upload claimed to be the same 287 bytes. It now has to come from the photo the draft
+ * actually holds: `source_sha256` is the API's dedupe key (`apps/api/requests.py`) and
+ * `byte_size` is what the worker will read after the PUT, so describing the wrong bytes is a
+ * silent data-integrity bug, not a cosmetic one.
+ *
+ * Returns `null` when the draft has no photo metadata (a mock capture, or a draft persisted
+ * before E6-T2). The caller fails that draft instead of inventing values — there is no honest
+ * default for a digest.
+ */
+export function createInputFor(draft: DraftItem): CreateItemInput | null {
+  const { photo_content_type: contentType, photo_byte_size: byteSize, photo_sha256: sha } =
+    draft;
+  if (!contentType || typeof byteSize !== "number" || !sha) return null;
+  if (!Number.isFinite(byteSize) || byteSize <= 0) return null;
+  if (!/^[0-9a-f]{64}$/.test(sha)) return null;
+  return {
+    filename: draft.photo_filename ?? "capture.jpg",
+    content_type: contentType,
+    byte_size: byteSize,
+    source_sha256: sha,
+  };
 }
 
 /** What the resume loop should do for a draft on mount / reconnect. */

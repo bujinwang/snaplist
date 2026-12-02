@@ -460,3 +460,100 @@ test("storageImportsExpoFileSystemStatically", () => {
     `${rel(storagePath)} must import expo-file-system statically`,
   );
 });
+
+/** A static ESM import of expo-camera — the real capture path (E6-T2). */
+const STATIC_EXPO_CAMERA_IMPORT = /\bfrom\s+["']expo-camera["']/;
+
+test("theCaptureScreenImportsExpoCameraStatically", () => {
+  // Same reasoning as the storage guard: `expo export` is what proves the native module lands
+  // in the Metro graph, but a static import is what Metro can follow at all. A runtime lookup
+  // would typecheck and then fail on the one screen the ticket is about.
+  assert.ok(STATIC_EXPO_CAMERA_IMPORT.test('import { CameraView } from "expo-camera";'));
+  assert.ok(!STATIC_EXPO_CAMERA_IMPORT.test('const name = "expo-camera";'));
+
+  const capturePath = join(srcRoot, "screens", "Capture.tsx");
+  const content = readFileSync(capturePath, "utf8");
+  assert.match(
+    content,
+    STATIC_EXPO_CAMERA_IMPORT,
+    `${rel(capturePath)} must import expo-camera statically`,
+  );
+  // The shutter must actually call the camera, not simulate one.
+  assert.match(content, /takePictureAsync\s*\(/, "the shutter must call takePictureAsync");
+  assert.match(content, /enableTorch=/, "the torch must use the real camera prop");
+});
+
+test("theCameraPermissionPluginIsConfigured", () => {
+  // `expo-camera` ships a config plugin that is NOT auto-applied. Without it an Android build
+  // never declares android.permission.CAMERA and the iOS Info.plist is left to whatever the
+  // static block happens to say. This guard pins the wiring; `npx expo config --type public`
+  // is the runtime proof (see HANDOFF-mobile.md).
+  const appJson = JSON.parse(readFileSync(join(mobileRoot, "app.json"), "utf8"));
+  const plugins = appJson.expo?.plugins;
+  assert.ok(Array.isArray(plugins), "app.json expo.plugins must be an array");
+
+  const camera = plugins.find(
+    (entry) => entry === "expo-camera" || (Array.isArray(entry) && entry[0] === "expo-camera"),
+  );
+  assert.ok(camera, 'app.json must list the "expo-camera" config plugin');
+
+  const options = Array.isArray(camera) ? camera[1] : {};
+  assert.equal(
+    options.recordAudioAndroid,
+    false,
+    "a photo app must not request android.permission.RECORD_AUDIO (recordAudioAndroid defaults to true)",
+  );
+  assert.equal(
+    options.microphonePermission,
+    false,
+    "no microphone usage string should be added for still photos",
+  );
+  assert.match(
+    options.cameraPermission,
+    /camera/i,
+    "the iOS camera usage string must explain the camera",
+  );
+  // Keep the static Info.plist string consistent with the plugin's.
+  assert.equal(appJson.expo.ios?.infoPlist?.NSCameraUsageDescription, options.cameraPermission);
+  // The photo-library string predates this ticket and must survive it.
+  assert.match(
+    appJson.expo.ios?.infoPlist?.NSPhotoLibraryUsageDescription ?? "",
+    /photo library/i,
+  );
+});
+
+test("liveModeNoLongerSendsTheRetiredFixture", () => {
+  // E6-T2 removed `src/lib/fixture*.ts`. Their reappearance — or a reference to the fixture
+  // constants — would mean live mode is describing bytes nobody photographed again.
+  assert.equal(
+    sourceFiles.filter((file) => /fixture/i.test(basename(file))).length,
+    0,
+    "src/ must not contain a fixture module",
+  );
+  const hits = offenders(/FIXTURE_(JPEG_)?(BASE64|SHA256|BYTE_SIZE|CONTENT_TYPE|FILENAME)/);
+  assert.deepEqual(hits, [], `retired fixture constants referenced:\n${hits.join("\n")}`);
+});
+
+test("aFailedBatchRowNamesWhichItemFailed", () => {
+  // E6-T6 DoD: "a per-item failure ... is visible per row (which item, which reason_code ->
+  // §6 copy, retry offered)". In a five-shot batch, five identical failure boxes with no
+  // `#N` are indistinguishable — the seller cannot tell which shot the Retry button retries.
+  // The other three row branches already render `{label}`; the failed branch is the one where
+  // identity matters most, so it is the one this guard pins.
+  const capture = readFileSync(join(srcRoot, "screens", "Capture.tsx"), "utf8");
+
+  const start = capture.indexOf('if (item.status === "failed"');
+  assert.ok(start !== -1, "Capture.tsx must have a failed-row branch");
+  // Bound the slice to this branch so a `{label}` in another row cannot satisfy it. The
+  // boundary must be the NEXT branch's `if (` — `item.blocked_by_quota` also appears inside
+  // this branch's own condition (`!item.blocked_by_quota`), so matching that string alone
+  // would truncate the slice before the label.
+  const rest = capture.slice(start + 1);
+  const nextBranch = rest.indexOf("if (item.blocked_by_quota)");
+  const body = nextBranch === -1 ? capture.slice(start) : rest.slice(0, nextBranch);
+  assert.match(
+    body,
+    /failLabel[\s\S]*\{label\}/,
+    "the failed-row branch must render the batch `label` (`#N`) so the seller knows which item failed",
+  );
+});

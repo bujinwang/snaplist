@@ -151,12 +151,29 @@ export interface DraftItem {
   idempotency_key: string;
   /** Local (native file / web data) URI of the captured bytes, staged for upload. */
   source_uri?: string;
+  /**
+   * Wire description of the bytes at `source_uri` (E6-T2). Computed once from the captured
+   * file (`lib/capturePhoto.ts`) and persisted with the draft, so a resume after a force-quit
+   * can replay `POST /v1/items` without re-reading the photo — and so the create never
+   * describes bytes other than the ones that will be uploaded.
+   */
+  photo_content_type?: string;
+  photo_byte_size?: number;
+  photo_sha256?: string;
+  photo_filename?: string;
   /** Progress of the two-step upload: create -> bytes in -> poll. */
   upload_state?: "pending" | "uploaded" | "failed";
   /** Last transport/API failure, for the draft row and support. Never a seller-facing code. */
   last_error?: string;
   capture_mode: CaptureMode;
   batch_index?: number;
+  /**
+   * What the shutter actually did (E6-T2): `"camera"` is a real photo from `expo-camera`,
+   * `"mock"` is the demo capture used when no camera is available (mock mode, permission
+   * denied, web without a device). The UI says which one it is; a mock item never claims to
+   * have been photographed.
+   */
+  capture_source?: "camera" | "mock";
   /** Mock "photo": a flat color stands in for the original capture. */
   originalColor: string;
   /** Mock "prettified" result: a flat color stands in for the prettified image. */
