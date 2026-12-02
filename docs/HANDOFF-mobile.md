@@ -63,12 +63,117 @@ Scope rule: stay in `apps/mobile/`. Reads `packages/shared` vocabulary and the A
   `@babel/runtime` symlink points at a path outside the worktree (pre-existing environment
   issue, unrelated to this change); run it from the main checkout before release.
 
-## E6-T2 — Capture (single item)
+## E6-T2 — Capture (single item) — updated 2026-12-01
 
-- Quad-guide overlay with corner ticks, mock camera preview, torch **toggle** (real torch
-  deferred — `expo-camera` not installed), and a "Shoot the back" prompt.
-- One tap simulates capture → upload → job → review with mock data (no backend).
-- Emits `upload_started` with `capture_mode: "single"`.
+`expo-camera@15.0.16` is installed (SDK 51). The screen now takes a **real** photo when the device
+has a camera and permission, and says plainly when it does not.
+
+- **Real capture**: `CameraView` (`facing="back"`) behind the same quad-guide overlay and
+  "Shoot the back" prompt. The shutter calls `takePictureAsync({ quality: 0.85, imageType: "jpg" })`
+  once the preview has fired `onCameraReady`. Torch is the real `enableTorch` prop while the camera
+  is live; on the demo path it stays a labelled state toggle.
+- **Honest fallback** (`src/lib/captureFallback.ts`, pure + tested): permission denied / blocked,
+  no camera, or a preview that fails to mount all fall back to the existing mock path and the
+  screen prints the reason in plain words. There is no code path that reports a capture that did
+  not happen: while the permission answer is unknown the shutter reads "Checking camera…" and is
+  disabled, and a mock item is labelled "(demo)" in the list.
+- **Native must not use `isAvailableAsync`**: `expo-camera@15`'s iOS/Android modules do not
+  implement it (`CameraViewModule.swift` / `.kt` expose no such function), so it rejects on every
+  real phone. `resolveCameraAvailability` therefore treats the probe as authoritative on **web
+  only**; on native availability is "the module loaded and the view mounted", with `onMountError`
+  as the failure signal. `test/capture-photo.test.mjs` pins the missing native function, so an
+  upgrade that adds it fails the test and forces this decision to be revisited.
+- **The 8x8 fixture is gone** (`src/lib/fixture.ts` / `fixturePhoto.ts` deleted). Live mode now
+  uploads the bytes it captured: `src/lib/capturePhoto.ts` persists the frame to
+  `documentDirectory/captures/<item_id>.<ext>` (not the evictable cache — a real photo cannot be
+  regenerated), reads it back, and computes `byte_size` / `source_sha256` with a hand-written
+  SHA-256 (`src/lib/photoBytes.ts`; Hermes has no guaranteed `crypto.subtle`). Those values and the
+  URI are persisted **on the draft**, so a resume after a force-quit replays the create and the PUT
+  for the same bytes. A draft with no photo metadata fails honestly instead of sending the fixture.
+- **Ordering (E6-T5 invariant)**: the photo is persisted and described *before* the draft is
+  committed, and the draft is committed *before* any network call. A copy that fails enqueues
+  nothing.
+- **Batch (E6-T6)** is unchanged in shape: each tap enqueues its own item with its own progress and
+  its own photo; per-item failure never aborts the others. A `busyRef` guard stops a double tap
+  from handing two drafts the same `batch_index`.
+- **Analytics** unchanged: `upload_started` carries `capture_mode` ("single"/"batch") and, in
+  batch, `batch_index` — emitted by the provider (at create time in live mode, at capture time in
+  mock mode).
+- **Config plugin**: `app.json` now lists `["expo-camera", { cameraPermission: <the existing
+  NSCameraUsageDescription string>, microphonePermission: false, recordAudioAndroid: false }]`.
+  `recordAudioAndroid` defaults to **true**; a still-photo app must not request
+  `android.permission.RECORD_AUDIO`. `NSPhotoLibraryUsageDescription` is untouched.
+
+### E6-T2 verification (2026-12-01)
+
+Run from `apps/mobile` in the `feat/e6t2-real-camera` worktree.
+
+```
+$ node --test test/*.test.mjs
+ℹ tests 103
+ℹ suites 0
+ℹ pass 103
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+```
+
+```
+$ npx tsc --noEmit
+(clean — exit 0, no output)
+```
+
+```
+$ npx expo config --type public      # the plugin is applied
+  android: {
+    package: 'com.snaplist.app',
+    permissions: [ 'android.permission.CAMERA' ]      # no RECORD_AUDIO
+  },
+  ios: { infoPlist: { NSCameraUsageDescription: 'SnapList uses the camera to photograph the garment you are selling.',
+                      NSPhotoLibraryUsageDescription: '…' } }
+```
+
+```
+$ npx expo export --platform web --output-dir /tmp/sn-e6t2-web --clear
+Web Bundled 2155ms index.ts (274 modules)
+_expo/static/js/web/index-4abe0768b85c587d8f224b2b1c23770c.js (,) 697 kB
+index.html (,) 1.18 kB
+metadata.json (,) 49 B
+App exported to: /tmp/sn-e6t2-web
+```
+
+The bundle is **697 kB** (baseline before this ticket: 663 kB — the ~34 kB delta is expo-camera's
+web module; both verified to contain "Live camera"/"Demo camera" copy, the new one also contains
+`takePictureAsync`/`isAvailableAsync`). Module count drifts with cache, as before; the byte figure
+is the stable one.
+
+**Worktree caveat, stated plainly.** `expo export` does not run in this worktree with the
+committed `metro.config.js`: the worktree has no root `node_modules`, and `apps/mobile/node_modules`
+is a symlink into the *main* checkout, which lies outside the worktree's watch folders, so Metro
+cannot crawl it (`Unable to resolve module @babel/runtime/helpers/interopRequireDefault`). The
+export above was produced by temporarily pointing `watchFolders` at the main checkout for the
+duration of the command and restoring `metro.config.js` immediately after (`git status` shows it
+unmodified). The same command run in the main checkout against the same source succeeds with the
+committed config. Nothing in `metro.config.js` was committed.
+
+### What I could NOT verify (E6-T2)
+
+- **No device and no simulator was used.** Real `takePictureAsync`, real `enableTorch`, the
+  permission prompt, `onCameraReady`, and `onMountError` are exercised only by types and by the
+  pure decision tests — not by a phone. The web fallback path (no camera in a headless browser)
+  is also not proof of phone behaviour.
+- **The 50 MB API body cap vs a real phone JPEG** is a reasoned argument (a 0.85-quality phone
+  JPEG is far below it), not a measurement.
+- **The native `isAvailableAsync` absence** is read from the installed Swift/Kotlin sources, not
+  observed at runtime on a device.
+- **A real worker accepting the captured photo** (`no_garment` clearing) needs the live API and a
+  real garment photo; not run here.
+- **iOS prebuild** was not run (no `expo prebuild` in this environment); the permission wiring is
+  verified through `expo config --type public` only, which shows the plugin's rendered
+  `android.permission.CAMERA` and the iOS usage strings. That is config, not a built app.
+- **Persistence across a real force-quit** on native is still the E6-T5 storage contract plus the
+  new `documentDirectory/captures/` copy; no force-quit was performed on a device.
 
 ## E6-T3 — Review + attribute editing
 
@@ -146,6 +251,16 @@ fails), then restored. 89 mobile tests pass, `tsc` clean.
 - A per-item failure is a first-class row (which item, §6 copy, Retry) and never aborts the others;
   partial success is the normal state.
 - `upload_started` carries `capture_mode: "batch"` and `batch_index`.
+- **DoD gap fixed (2026-12-02).** The failed-row branch rendered the §6 copy and Retry but
+  **not** the `#N` batch label the other three branches show — so five failed shots in a batch
+  were five identical boxes, and the seller could not tell which one Retry retried. That is
+  exactly the "which item" the ticket's DoD names. The label is now rendered above the copy;
+  pinned by `static-guards.test.mjs::aFailedBatchRowNamesWhichItemFailed`, proven red by
+  removing the label, then restored.
+- **Still not device-verified:** the E6-T6 acceptance is "shoot 5, kill the app mid-batch,
+  relaunch, paste the queue state". The queue/partial-success logic is exercised by the draft
+  provider's tests and the storage contract, but a real kill-and-relaunch on a device is not
+  possible here (same limitation as E6-T1's force-quit).
 
 ## Verification output (real)
 
@@ -204,9 +319,11 @@ regression, and do not use them as a cache key.
 
 ## What is stubbed / deferred (honest)
 
-- **`expo-camera` is not installed** (registry mirror refused tarballs): the camera preview is a
-  styled mock and the torch is a state toggle. Real capture wiring is deferred until the package
-  can be installed. This is why screenshots are "code-renderable" but not device-captured.
+- **`expo-camera` is installed** (15.0.16) and the capture screen takes a real photo when the
+  device has a camera and permission (E6-T2, updated 2026-12-01). The mock path remains for mock
+  mode, denied/blocked permission, no camera, and a preview that fails to mount — and the UI says
+  which one is live. **No device or simulator has been run**, so the camera behaviour itself is
+  still unverified on hardware (see the E6-T2 section).
 - **`expo-file-system` is installed** (17.0.1): the draft queue really does survive a force-quit.
   `expo-sqlite` is intentionally NOT added — see E6-T5 above. `localStorage` covers web.
 - **Supabase is installed and imported statically** (`@supabase/supabase-js` ^2.119.0 +
@@ -223,12 +340,16 @@ regression, and do not use them as a cache key.
 
 1. E6 is built end-to-end in mock mode: Capture → Review/Attributes → On-model → Export, plus Drafts.
 2. `tsc --noEmit` is clean; no `any` in the app.
-3. `expo export` succeeds for iOS (628 modules, 2.17 MB) and web (647 kB; module count drifts with cache).
+3. `expo export` succeeds for iOS (628 modules, 2.17 MB, pre-E6-T2) and web (697 kB after E6-T2;
+   module count drifts with cache). The E6-T2 web export needed a temporary worktree-only Metro
+   `watchFolders` tweak — see that section; `metro.config.js` is uncommitted/unchanged.
 4. Every screen renders with mock data when `API_BASE` is unset.
 5. All frozen analytics events are emitted from the screen that owns them.
 6. On-model quotes the E9 consent block verbatim and gates the render on acknowledgement.
 7. Offline queue persists and resumes; the 4th capture is saved, not lost.
 8. Batch is per-item with partial success and per-row retry.
-9. Deferred: real camera native module, SQLite (not needed). Export + paywall variant are live-wired
-   (unit-tested against the real server shapes; not run against a started server).
-10. Next: install `expo-camera` when the registry recovers, then run `npx expo start` on a device.
+9. E6-T2 (2026-12-01): real `expo-camera` capture with an honest mock fallback; live mode uploads
+   the captured bytes and their real digest, not the retired 8x8 fixture. E6-T4: export and the
+   paywall variant are live-wired (unit-tested against the real server shapes; not run against a
+   started server). Still deferred: SQLite (not needed).
+10. Next: run `npx expo start` on a real device (the one thing E6-T2 could not verify).

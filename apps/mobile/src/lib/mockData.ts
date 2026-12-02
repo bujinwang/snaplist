@@ -145,10 +145,26 @@ export function defaultAttributes(): ItemAttributes {
   };
 }
 
+/**
+ * Extra fields the capture path knows at shutter time (E6-T2). All optional: a mock-mode
+ * capture passes none of them and keeps the original behaviour.
+ */
+export interface DraftCaptureSeed {
+  /** `"camera"` for a real `expo-camera` frame, `"mock"` for the demo path. */
+  capture_source?: "camera" | "mock";
+  /** Durable URI of the captured bytes (native file / web data URI). */
+  source_uri?: string;
+  photo_content_type?: string;
+  photo_byte_size?: number;
+  photo_sha256?: string;
+  photo_filename?: string;
+}
+
 export function createDraftItem(
   mode: "single" | "batch",
   batchIndex: number | undefined,
   id: string,
+  seed: DraftCaptureSeed = {},
 ): DraftItem {
   const h = hashString(id);
   return {
@@ -158,6 +174,14 @@ export function createDraftItem(
     idempotency_key: uuidv4(),
     capture_mode: mode,
     batch_index: batchIndex,
+    ...(seed.capture_source ? { capture_source: seed.capture_source } : {}),
+    ...(seed.source_uri ? { source_uri: seed.source_uri } : {}),
+    ...(seed.photo_content_type ? { photo_content_type: seed.photo_content_type } : {}),
+    ...(typeof seed.photo_byte_size === "number"
+      ? { photo_byte_size: seed.photo_byte_size }
+      : {}),
+    ...(seed.photo_sha256 ? { photo_sha256: seed.photo_sha256 } : {}),
+    ...(seed.photo_filename ? { photo_filename: seed.photo_filename } : {}),
     originalColor: pick(ORIGINAL_COLORS, h),
     prettifiedColor: pick(PRETTIFIED_COLORS, h >> 2),
     status: "queued",
