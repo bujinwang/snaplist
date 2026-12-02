@@ -167,6 +167,17 @@ Test counts: **163 pytest** (128 API + 27 vision + 8 evals — QA's three new fi
 | — | E5-T3 job worker | **built — Pip, 2026-10-28, second session (§13)**: claim/run/retry/recover all real; every built-in handler still terminates `failed(INTERNAL)` until the vision stages land | §13 |
 | — | E8-T1/T2 Stripe | **501**, names the missing secret | §3 P |
 
+> **Corrected 2026-12-01 — the table above is the 2026-10-28 state.** Since it was written:
+> E5-T5 asymmetric JWTs and the ADR-003 merge landed (§21, `apps/api/auth.py`,
+> `apps/api/routers/account.py`); E5-T4 storage and the signed-upload flow landed (the
+> `# E5-T4 — Storage` addendum below, `apps/api/routers/uploads.py`); the E1/E2/E3 vision stages
+> and the E4 VTON adapter seam are implemented in `packages/vision/` (their model backends still
+> raise `StageNotImplemented` when torch/SDXL or credentials are absent); and E8-T2 Stripe
+> webhooks are implemented and tested (`apps/api/routers/webhooks.py`,
+> `apps/api/tests/test_webhooks.py`), while E8-T1 checkout remains 501 even with `STRIPE_SECRET`
+> (`apps/api/routers/billing.py:48-50`). The rows, and the §2 caveats they point at, are left
+> verbatim.
+
 ---
 
 ## 2. The honest caveats (read these before quoting anything above)
