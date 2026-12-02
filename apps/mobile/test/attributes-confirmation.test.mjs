@@ -159,9 +159,12 @@ test("review_screen_actually_confirms_the_edit", () => {
     /const nextAttrs = applyHumanConfirmation\(/,
     "the confirmed attributes must be what the optimistic update and the patch both use",
   );
+  // The optional third argument is the client-reported `fields_touched` count (sent as
+  // `X-SnapList-Fields-Touched`, see apps/api/routers/items.py). The whole attribute set is
+  // still the second argument; a partial patch would be a regression.
   assert.match(
     body,
-    /patchAttributes\(\s*item\.item_id\s*,\s*nextAttrs\s*\)/,
+    /patchAttributes\(\s*item\.item_id\s*,\s*nextAttrs\s*(?:,\s*[^)]*)?\)/,
     "patchAttributes must receive the whole attribute set, not a partial patch",
   );
   assert.doesNotMatch(

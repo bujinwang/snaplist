@@ -12,6 +12,7 @@
  */
 
 import { appVersion, config, hasApi, PlatformName } from "./env";
+import { getApiAuthHeaders, joinApiUrl } from "./api";
 import { uuidv4 } from "./uuid";
 import { Platform } from "react-native";
 
@@ -136,9 +137,12 @@ async function send(event: AnalyticsEvent): Promise<void> {
     return;
   }
   try {
-    await fetch(`${config.apiBase}/v1/events`, {
+    // The events route is authenticated like every other /v1 route: without these headers the
+    // API answers 401 and the event is lost. The event payload itself is unchanged.
+    const auth = await getApiAuthHeaders();
+    await fetch(joinApiUrl(config.apiBase, "/v1/events"), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...auth },
       body: JSON.stringify(event),
     });
   } catch (err) {
