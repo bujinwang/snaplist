@@ -162,3 +162,83 @@ test("without a Supabase token the local-dev header is attached", async () => {
   assert.equal(headerValue(init.headers, "authorization"), undefined);
   assert.equal(JSON.parse(init.body).event, "paywall_impression");
 });
+
+// ---------------------------------------------------------------------------------------------
+// A rejected send is logged, never silently dropped
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Capture `console.warn` for one test and restore it even when an assertion throws.
+ *
+ * Before the fix `send()` never inspected `response.ok`, so a 401/404/422/429 lost the event
+ * with no trace at all. The emitter must still never throw (analytics cannot break the UX), so
+ * the observable is the warning.
+ */
+function captureWarnings() {
+  const entries = [];
+  const original = console.warn;
+  console.warn = (...args) => {
+    entries.push(args.map((arg) => String(arg)).join(" "));
+  };
+  return {
+    entries,
+    restore: () => {
+      console.warn = original;
+    },
+  };
+}
+
+async function assertRejectedSendIsWarned(status, body) {
+  api.configureApiAuth({
+    getAccessToken: async () => "access-token",
+    getUserId: () => "user-id",
+  });
+  analytics.configureAnalytics({ subject: "usr_user-id", sessionId: `session-${status}` });
+
+  const previousFetch = globalThis.fetch;
+  const fetchImpl = async () => ({
+    ok: false,
+    status,
+    headers: { get: () => null },
+    text: async () => body,
+  });
+  globalThis.fetch = fetchImpl;
+  const warnings = captureWarnings();
+
+  try {
+    assert.doesNotThrow(() =>
+      analytics.track("upload_started", {
+        item_id: "11111111-1111-4111-8111-111111111111",
+        source: "camera",
+        capture_mode: "single",
+      }),
+    );
+    await tick();
+  } finally {
+    warnings.restore();
+    globalThis.fetch = previousFetch;
+  }
+
+  assert.ok(
+    warnings.entries.some((entry) => entry.includes(String(status))),
+    `a ${status} response must be logged with its status: ${warnings.entries.join(" | ")}`,
+  );
+  assert.ok(
+    warnings.entries.some((entry) => entry.includes("unauthorized") || entry.includes("invalid_request")),
+    "the warning must carry a short body snippet",
+  );
+}
+
+test("a 401 from POST /v1/events is logged with the status and never thrown", async () => {
+  await assertRejectedSendIsWarned(
+    401,
+    JSON.stringify({ error: { code: "unauthorized", message: "Sign in again." } }),
+  );
+});
+
+test("a 422 from POST /v1/events is logged with the status and never thrown", async () => {
+  await assertRejectedSendIsWarned(
+    422,
+    JSON.stringify({ error: { code: "invalid_request", message: "Body failed validation." } }),
+  );
+});

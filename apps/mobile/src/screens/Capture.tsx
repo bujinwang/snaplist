@@ -284,6 +284,7 @@ export function CaptureScreen(): JSX.Element {
       {quotaItem && quotaItem.blocked_by_quota ? (
         <PaywallCard
           trigger="upload_4th"
+          quota={drafts.quota}
           onUpgrade={drafts.upgradeToPro}
           onDismiss={() => setQuotaItemId(null)}
         />

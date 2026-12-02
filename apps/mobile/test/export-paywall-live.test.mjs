@@ -37,6 +37,7 @@ execFileSync(
     nodeRequire.resolve("typescript/bin/tsc"),
     join("src", "lib", "apiCore.ts"),
     join("src", "lib", "exportFlow.ts"),
+    join("src", "lib", "delivery.ts"),
     "--outDir",
     scratch,
     "--rootDir",
@@ -58,6 +59,7 @@ execFileSync(
 
 const core = nodeRequire(join(scratch, "lib", "apiCore.js"));
 const flow = nodeRequire(join(scratch, "lib", "exportFlow.js"));
+const deliveryLib = nodeRequire(join(scratch, "lib", "delivery.js"));
 
 const { ApiError, createApiClient } = core;
 const {
@@ -66,6 +68,7 @@ const {
   runLiveExport,
   utf8ByteLength,
 } = flow;
+const { copyToClipboard, deliveryNotSavedMessage } = deliveryLib;
 
 after(() => {
   rmSync(scratch, { recursive: true, force: true });
@@ -121,6 +124,23 @@ function sinkRecorder() {
     delivered: (fields) => events.push({ event: "export_delivered", ...fields }),
   };
   return { events, sink };
+}
+
+/**
+ * An injectable delivery action that records the hand-off. The export flow must not emit
+ * `export_delivered` until this resolves as `delivered`.
+ */
+function delivering(status = "delivered", message) {
+  const calls = [];
+  return {
+    calls,
+    delivery: {
+      deliver: async (input) => {
+        calls.push(input);
+        return { status, ...(message ? { message } : {}) };
+      },
+    },
+  };
 }
 
 function batch(overrides = {}) {
@@ -236,15 +256,22 @@ test("a successful export emits export_clicked then export_delivered", async () 
     },
   };
 
+  const { delivery, calls } = delivering();
+
   const result = await runLiveExport({
     client,
     itemId: ITEM_ID,
     marketplace: "ebay",
     sink,
+    delivery,
     now: () => 1000,
   });
 
   assert.equal(result.ok, true);
+  // The file was handed over (the injected action ran) before `delivered` could fire.
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].title, /ebay/i);
+  assert.equal(calls[0].csv, "h\nr1\nr2");
   assert.deepEqual(events.map((e) => e.event), ["export_clicked", "export_delivered"]);
 
   const [clicked, delivered] = events;
@@ -271,7 +298,13 @@ test("a rejected export emits export_clicked only", async () => {
     },
   };
 
-  const result = await runLiveExport({ client, itemId: ITEM_ID, marketplace: "poshmark", sink });
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "poshmark",
+    sink,
+    delivery: delivering().delivery,
+  });
 
   assert.equal(result.ok, false);
   assert.equal(result.quotaExceeded, false);
@@ -287,7 +320,13 @@ test("a 422 without missing_fields falls back to the server message", async () =
       throw new ApiError(422, "invalid_request", "No row could be exported.");
     },
   };
-  const result = await runLiveExport({ client, itemId: ITEM_ID, marketplace: "ebay", sink });
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "ebay",
+    sink,
+    delivery: delivering().delivery,
+  });
   assert.equal(result.ok, false);
   assert.match(result.message, /No row could be exported/);
 });
@@ -296,15 +335,30 @@ test("a 402 export reports the quota wall and emits export_clicked only", async 
   const { events, sink } = sinkRecorder();
   const client = {
     createExport: async () => {
-      throw new ApiError(402, "quota_exceeded", "Free plan allows 3 exports.");
+      throw new ApiError(402, "quota_exceeded", "Starter plan allows 100 items per month.", {
+        details: { plan: "starter", limit: "100", used: "100" },
+      });
     },
   };
 
-  const result = await runLiveExport({ client, itemId: ITEM_ID, marketplace: "ebay", sink });
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "ebay",
+    sink,
+    delivery: delivering().delivery,
+  });
 
   assert.equal(result.ok, false);
   assert.equal(result.quotaExceeded, true);
   assert.match(result.message, /free export limit/i);
+  // The 402's own details are propagated (fix 6) instead of being dropped.
+  assert.deepEqual(result.quota, {
+    plan: "starter",
+    limit: 100,
+    used: 100,
+    remaining: 0,
+  });
   assert.deepEqual(events.map((e) => e.event), ["export_clicked"]);
 });
 
@@ -316,7 +370,13 @@ test("a transport failure emits export_clicked only and says so", async () => {
     },
   };
 
-  const result = await runLiveExport({ client, itemId: ITEM_ID, marketplace: "ebay", sink });
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "ebay",
+    sink,
+    delivery: delivering().delivery,
+  });
 
   assert.equal(result.ok, false);
   assert.match(result.message, /couldn't reach the server/i);
@@ -327,12 +387,124 @@ test("a 200 with an empty CSV is not a delivered file", async () => {
   const { events, sink } = sinkRecorder();
   const client = { createExport: async () => batch({ csv: "", exported: [] }) };
 
-  const result = await runLiveExport({ client, itemId: ITEM_ID, marketplace: "ebay", sink });
+  const { delivery, calls } = delivering();
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "ebay",
+    sink,
+    delivery,
+  });
 
   assert.equal(result.ok, false);
+  // No file was produced, so nothing was handed over.
+  assert.equal(calls.length, 0);
   assert.deepEqual(events.map((e) => e.event), ["export_clicked"]);
   // describeExport agrees when called directly.
   assert.equal(describeExport(batch({ csv: "" })).ok, false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Delivery: a server JSON body is not a file the seller can take
+// ---------------------------------------------------------------------------------------------
+
+test("a dismissed share emits export_clicked only and never claims the file was saved", async () => {
+  const { events, sink } = sinkRecorder();
+  const client = { createExport: async () => batch({ csv: "h\nr" }) };
+  const { delivery, calls } = delivering("cancelled", "Sharing was cancelled, so the file was not saved.");
+
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "ebay",
+    sink,
+    delivery,
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(calls.length, 1, "the share sheet was actually opened");
+  assert.match(result.message, /not saved/i);
+  // The server produced bytes, but the seller did not get them.
+  assert.equal(result.fileProduced.bytes, utf8ByteLength("h\nr"));
+  assert.deepEqual(events.map((e) => e.event), ["export_clicked"]);
+});
+
+test("a failed delivery emits export_clicked only and says nothing was saved", async () => {
+  const { events, sink } = sinkRecorder();
+  const client = { createExport: async () => batch({ csv: "h\nr" }) };
+  const { delivery } = delivering("failed");
+
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "vinted",
+    sink,
+    delivery,
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, false);
+  assert.match(result.message, /nothing was saved/i);
+  assert.deepEqual(events.map((e) => e.event), ["export_clicked"]);
+});
+
+test("export_delivered fires only after the delivery action resolves as delivered", async () => {
+  const order = [];
+  const sink = {
+    clicked: () => order.push("export_clicked"),
+    delivered: () => order.push("export_delivered"),
+  };
+  const delivery = {
+    deliver: async () => {
+      order.push("delivery");
+      return { status: "delivered" };
+    },
+  };
+  const client = { createExport: async () => batch({ csv: "h\nr" }) };
+
+  const result = await runLiveExport({
+    client,
+    itemId: ITEM_ID,
+    marketplace: "ebay",
+    sink,
+    delivery,
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(order, ["export_clicked", "delivery", "export_delivered"]);
+});
+
+test("the web clipboard fallback is delivered only when writeText actually succeeds", async () => {
+  let written = null;
+  const ok = await copyToClipboard("a,b\n1,2", {
+    writeText: async (text) => {
+      written = text;
+    },
+  });
+  assert.deepEqual(ok, { status: "delivered" });
+  assert.equal(written, "a,b\n1,2");
+
+  const denied = await copyToClipboard("a,b", {
+    writeText: async () => {
+      throw new Error("NotAllowedError");
+    },
+  });
+  assert.equal(denied.status, "failed");
+  assert.match(denied.message, /select it above|select the csv above/i);
+
+  // No clipboard at all (insecure origin / older browser) is a failure, never a fake copy.
+  assert.equal((await copyToClipboard("a,b", null)).status, "failed");
+  assert.equal((await copyToClipboard("a,b", undefined)).status, "failed");
+});
+
+test("delivery copy never renders a reason_code", () => {
+  for (const status of ["cancelled", "failed", "delivered"]) {
+    assert.doesNotMatch(
+      deliveryNotSavedMessage(status),
+      /reason_code|insufficient_data|quota_exceeded|not_implemented|internal/,
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------------------------

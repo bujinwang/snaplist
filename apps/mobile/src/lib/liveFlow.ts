@@ -21,6 +21,7 @@ import {
   IDEMPOTENCY_KEY_MAX_LENGTH,
   IDEMPOTENCY_KEY_MIN_LENGTH,
   isValidIdempotencyKey,
+  type AssetPackResponse,
   type CreateItemInput,
   type JobResponse,
 } from "./apiCore";
@@ -92,6 +93,44 @@ export function nextLiveStep(draft: DraftItem): LiveStep {
     return draft.upload_state === "uploaded" ? "poll" : "create";
   }
   return "create";
+}
+
+/**
+ * Whether a reconnect should resume this draft.
+ *
+ * Live mode delegates to `nextLiveStep`, which returns `"none"` for a `failed` draft: a failed
+ * job is terminal, so re-polling it on every reconnect can only replay the same failure. Mock
+ * mode keeps its old behaviour (a failed simulated row is worth rerunning), because there is no
+ * server job to distinguish there.
+ *
+ * This used to be an inline status check that included `failed` on both paths, so every
+ * reconnect re-polled a dead job in live mode.
+ */
+export function shouldResumeOnReconnect(draft: DraftItem, live: boolean): boolean {
+  if (draft.blocked_by_quota) return false;
+  if (live) return nextLiveStep(draft) !== "none";
+  return (
+    draft.status === "queued" ||
+    draft.status === "running" ||
+    draft.status === "failed"
+  );
+}
+
+/**
+ * Merge the persisted queue into whatever is already in memory after `loadDraftItems()`.
+ *
+ * The load effect awaits disk while a capture can commit a new draft. Committing `loaded`
+ * directly would overwrite that capture and lose the photo reference from the screen (the bytes
+ * stay on disk, but the row that points at them is gone). Merging by `item_id`, with the
+ * in-memory copy winning for a duplicate, keeps anything captured during the load and leaves
+ * the persisted rows in their stored order after it.
+ */
+export function mergeLoadedDrafts(
+  current: readonly DraftItem[],
+  loaded: readonly DraftItem[],
+): DraftItem[] {
+  const currentIds = new Set(current.map((it) => it.item_id));
+  return [...current, ...loaded.filter((it) => !currentIds.has(it.item_id))];
 }
 
 /**
@@ -197,6 +236,86 @@ export function withUploadFailure(draft: DraftItem, message: string): DraftItem 
 export function withJobRunning(draft: DraftItem): DraftItem {
   if (draft.status === "done" || draft.status === "failed") return draft;
   return { ...draft, status: "running", last_error: undefined };
+}
+
+/**
+ * The job said `done`, but its AssetPack could not be fetched (E6-T4 follow-up).
+ *
+ * This must NOT be a terminal failure. `retryDraft` treats "failed + uploaded + server ids" as
+ * "the job is dead, mint a new item", which would spend a second quota unit for one garment —
+ * even though the job succeeded and the quota was already spent. Staying `running` with the
+ * server ids and `upload_state: "uploaded"` keeps `nextLiveStep` at `"poll"`, so the existing
+ * mount/reconnect resume re-polls the (already `done`) job and re-fetches the item. `retryDraft`
+ * cannot mint a new item for a non-`failed` draft, which is the invariant we want.
+ */
+export function withItemFetchPending(draft: DraftItem, message: string): DraftItem {
+  return {
+    ...draft,
+    status: "running",
+    reason_code: undefined,
+    last_error: message,
+  };
+}
+
+/** Only the one client method the AssetPack fetch needs, so a test can pass a plain object. */
+export interface AssetPackFetchClient {
+  getItem(itemId: string): Promise<AssetPackResponse>;
+}
+
+export type AssetPackFetchResult =
+  | { ok: true; pack: AssetPackResponse; attributes: ItemAttributes }
+  | { ok: false; message: string };
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Fetch the finished job's AssetPack, retrying a small number of times with backoff.
+ *
+ * A `done` job is followed by an immediate `GET /v1/items/{id}`. A gateway hiccup or a write
+ * that is one request behind the job row used to become a terminal `internal` failure, which
+ * then let Retry spend a second quota unit. Three attempts on a 300 ms backoff absorbs the
+ * transient case; after that the caller leaves the draft resumable instead of failing it.
+ *
+ * `sleep`, `attempts` and `backoffMs` are injectable so tests run without real timers.
+ */
+export async function fetchAssetPackWithRetry(params: {
+  client: AssetPackFetchClient;
+  itemId: string;
+  attempts?: number;
+  backoffMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  isOnline?: () => boolean;
+}): Promise<AssetPackFetchResult> {
+  const attempts = Math.max(1, Math.floor(params.attempts ?? 3));
+  const waitImpl = params.sleep ?? sleep;
+  let waitMs = Math.max(0, params.backoffMs ?? 300);
+  let message = "The job finished but its result is not available yet.";
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (params.isOnline && !params.isOnline()) {
+      return {
+        ok: false,
+        message: "Waiting for a connection to fetch the finished item.",
+      };
+    }
+    try {
+      const pack = await params.client.getItem(params.itemId);
+      if (pack.attributes) {
+        return { ok: true, pack, attributes: pack.attributes };
+      }
+      message = "The job finished but its attributes are not on the item yet.";
+    } catch (error) {
+      message = errorMessage(error);
+    }
+    if (attempt < attempts - 1) {
+      await waitImpl(waitMs);
+      waitMs = Math.min(Math.max(0, Math.round(waitMs * 2)), 2000);
+    }
+  }
+
+  return { ok: false, message };
 }
 
 export function withJobDone(
