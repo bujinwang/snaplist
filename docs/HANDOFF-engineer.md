@@ -2362,3 +2362,38 @@ client to the route is part of the larger "mobile live mode" work, not this tick
 paywall + parity **17 passed**; whole-repo pytest **1086 passed / 5 skipped / 1 xfailed**; JS
 `packages/shared` 81/81 (one new zod test). Mutations red before restore: returning a random
 variant (3 tests), dropping the auth dependency (1 test).
+
+## 23. Correction — 2026-12-02: mobile is live-wired, and `expo-camera` is installed
+
+**The §22 text above is the 2026-12-01 record, not the current tree.** Its three claims at lines
+2356–2359 — the mobile screen "still derives the mock variant", the app "has no live backend
+wiring yet (every screen is mock)", and "`expo-camera` is not installed, so capture is a tap" —
+are no longer true on `origin/master` (`cf89803`):
+
+- `expo-camera` **15.0.16** and its config plugin are installed
+  (`apps/mobile/package.json:20`, `apps/mobile/app.json:13-17`). `Capture.tsx` renders
+  `CameraView` and calls `takePictureAsync` (`apps/mobile/src/screens/Capture.tsx:31,138,205`),
+  and the captured bytes are persisted with their real digest
+  (`apps/mobile/src/lib/capturePhoto.ts:141,206-207`).
+- Live mode (`API_BASE` set — `apps/mobile/src/lib/env.ts:45`) calls `POST /v1/items`,
+  `GET /v1/items/{id}`, `PATCH /v1/items/{id}/attributes`, `POST /v1/exports` and
+  `GET /v1/paywall/variant` through the authenticated client
+  (`apps/mobile/src/lib/apiCore.ts:316,466,477,487,497,501`).
+- The paywall reads the server's sticky variant in live mode instead of the mock hash
+  (`apps/mobile/src/screens/Paywall.tsx:8-12,73-102`); the deterministic subject hash remains
+  for mock mode only.
+- Event `item_id` is the server id whenever one exists
+  (`apps/mobile/src/lib/liveFlow.ts:396-399`), and the analytics emitter now sends auth headers
+  (`apps/mobile/src/lib/analytics.ts:139-146`), pinned by
+  `apps/mobile/test/analytics-auth.test.mjs`.
+
+**Also stale — §5.1 item 1 (the 2026-10-28 record).** `Envelope` now carries `event_id`
+(`apps/mobile/src/lib/analytics.ts:24`), `track()` fills it with a uuid
+(`apps/mobile/src/lib/analytics.ts:175`), `validate()` requires it
+(`apps/mobile/src/lib/analytics.ts:116`), and the server's envelope declares the same field
+(`apps/api/routers/events.py:196,212`). The client/route asymmetry this section warned about is
+gone.
+
+**Verified 2026-12-02:** `cd apps/mobile && node --test test/*.test.mjs` → **154 tests, 154 pass,
+0 fail**; `npx tsc --noEmit` → exit 0. Not verified here: a live server round trip, the same
+limitation §22 records.
