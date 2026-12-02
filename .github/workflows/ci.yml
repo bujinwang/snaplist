@@ -84,6 +84,10 @@ jobs:
         run: bash infra/ci/steps.sh toolchain_probe
       - name: contract_gate
         run: bash infra/ci/steps.sh contract_gate
+      # The landing page's seller-facing claims must match docs/METRICS.md. Pure stdlib, runs
+      # before install, same fail-fast position as contract_gate (see steps.sh).
+      - name: landing_claims
+        run: bash infra/ci/steps.sh landing_claims
       - name: install
         run: bash infra/ci/steps.sh install
       - name: lint_py
