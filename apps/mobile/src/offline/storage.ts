@@ -84,7 +84,7 @@
 
 import * as FileSystem from "expo-file-system";
 
-import { DraftItem } from "../lib/types";
+import { DraftItem, JobState } from "../lib/types";
 
 const STORAGE_KEY = "snaplist.drafts.v1";
 
@@ -115,8 +115,70 @@ function getLocalStorage(): Storage | null {
   return null;
 }
 
-function isDraftArray(value: unknown): value is DraftItem[] {
-  return Array.isArray(value);
+const JOB_STATES: readonly JobState[] = ["queued", "running", "done", "failed"];
+
+function isJobState(value: unknown): value is JobState {
+  return typeof value === "string" && (JOB_STATES as readonly string[]).includes(value);
+}
+
+function asCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Validate one persisted row and REPAIR it where the repair cannot lose data.
+ *
+ * The old check was `Array.isArray`, so a syntactically valid but malformed
+ * document (`[{}]`) loaded, and `Drafts.tsx` then called `item.item_id.slice`
+ * and crashed the screen at launch. Validation belongs at this boundary, not in
+ * every screen.
+ *
+ * Policy — repair, do not drop, whenever the row can be identified:
+ *   - no usable `item_id` -> drop: it is the key every screen and the resume loop
+ *     use, and an unkeyed row cannot be rendered or recovered;
+ *   - anything else is normalised: an unknown `status` becomes `queued` (the
+ *     resume loop re-derives the next step from the ids and `upload_state`, so a
+ *     reset status cannot lose a photo, whereas dropping the row would orphan
+ *     the staged file), missing counters become `0`, a non-array
+ *     `on_model_urls` becomes `[]`.
+ *
+ * Repair is preferred because the draft row is the only pointer to a staged
+ * photo: dropping the row leaks the file and loses the seller's capture.
+ */
+function sanitizeDraftItem(value: unknown): DraftItem | null {
+  if (typeof value !== "object" || value === null) return null;
+  const row = value as Record<string, unknown>;
+  const itemId = row.item_id;
+  if (typeof itemId !== "string" || itemId.trim().length === 0) return null;
+
+  return {
+    ...(value as DraftItem),
+    item_id: itemId,
+    status: isJobState(row.status) ? row.status : "queued",
+    capture_mode: row.capture_mode === "batch" ? "batch" : "single",
+    job_latency_ms: asCount(row.job_latency_ms),
+    prettify_latency_ms: asCount(row.prettify_latency_ms),
+    attrs_latency_ms: asCount(row.attrs_latency_ms),
+    on_model_urls: Array.isArray(row.on_model_urls) ? (row.on_model_urls as string[]) : [],
+    blocked_by_quota: row.blocked_by_quota === true,
+  };
+}
+
+/**
+ * Parse a persisted payload into usable drafts, or null when it is not an array
+ * at all (so a different backend may still answer).
+ *
+ * An array with unusable rows returns the repaired survivors — possibly `[]`,
+ * which is a real answer ("this document has no drafts"), not a corrupt one.
+ */
+function sanitizeDraftArray(value: unknown): DraftItem[] | null {
+  if (!Array.isArray(value)) return null;
+  const drafts: DraftItem[] = [];
+  for (const entry of value) {
+    const draft = sanitizeDraftItem(entry);
+    if (draft) drafts.push(draft);
+  }
+  return drafts;
 }
 
 /**
@@ -131,7 +193,7 @@ function isDraftArray(value: unknown): value is DraftItem[] {
 async function readDraftSnapshot(filePath: string): Promise<DraftItem[] | null> {
   const raw = await FileSystem.readAsStringAsync(filePath);
   const parsed: unknown = JSON.parse(raw);
-  return isDraftArray(parsed) ? parsed : null;
+  return sanitizeDraftArray(parsed);
 }
 
 /**
@@ -197,7 +259,8 @@ export async function loadDraftItems(): Promise<DraftItem[]> {
     if (raw) {
       try {
         const parsed: unknown = JSON.parse(raw);
-        if (isDraftArray(parsed)) return parsed;
+        const drafts = sanitizeDraftArray(parsed);
+        if (drafts) return drafts;
       } catch {
         // corrupt entry — ignore
       }

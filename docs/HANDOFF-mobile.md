@@ -480,3 +480,23 @@ regression, and do not use them as a cache key.
 > older figures in this document are the 89-test count in the `item_id` fix, the 103-test E6-T2
 > block, and the 113-test E6-T4 block; none of those behavioural claims is retracted. The current
 > suite spans 11 `test/*.test.mjs` files.
+
+### Draft-load validation (2026-12-02)
+
+The queue loader accepted any JSON array (`Array.isArray` only), so a syntactically valid but
+malformed document — `[{}]` — loaded and `Drafts.tsx` crashed at `item.item_id.slice` on
+launch. Validation now happens at that boundary, not in each screen:
+
+- a row with no usable `item_id` is **dropped** (it is the key every screen and the resume loop
+  use; it cannot be rendered or recovered);
+- an identifiable row is **repaired**, not dropped — unknown `status` → `queued` (resume
+  re-derives the next step from ids + `upload_state`), bad `capture_mode` → `single`, negative
+  or non-numeric latencies → `0`, non-array `on_model_urls` → `[]`, non-boolean
+  `blocked_by_quota` → `false`. Repair is chosen because the draft row is the only pointer to a
+  staged photo; dropping it would orphan the file.
+- both backends (file system and `localStorage`) go through the same sanitizer.
+
+Tests: four new cases in `test/storage-contract.test.mjs` (malformed rows never reach the
+screen; an unkeyed row is dropped and the rest kept; a damaged-but-identifiable row is repaired;
+`localStorage` rows are validated too). Full suite **199 pass**, `tsc` clean. The repair test is
+proven red by removing the repair (1 failure), then restored.

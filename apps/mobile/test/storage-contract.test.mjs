@@ -177,7 +177,20 @@ const PATH = "file:///documents/snaplist.drafts.v1.json";
 const TMP = `${PATH}.tmp`;
 const KEY = "snaplist.drafts.v1";
 
-const item = (id) => ({ id, status: "queued" });
+// A realistic persisted row. The loader now validates *rows*, not just "is this an array"
+// (a malformed `[{}]` used to reach `Drafts.tsx` and crash it at `item_id.slice`), so the
+// fixtures must carry the fields a real `createDraftItem` writes. The loader repairs or drops
+// malformed rows; these cases exercise the persistence plumbing, so they use valid rows.
+const item = (id) => ({
+  item_id: id,
+  status: "queued",
+  capture_mode: "single",
+  job_latency_ms: 0,
+  prettify_latency_ms: 0,
+  attrs_latency_ms: 0,
+  on_model_urls: [],
+  blocked_by_quota: false,
+});
 const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class FakeStorage {
@@ -627,4 +640,71 @@ test("snapshot_survives_failed_move", { timeout: TIMEOUT }, async () => {
 
   assert.deepEqual(loaded, items, "a failed move must not lose the snapshot: the tmp holds the only copy");
   assert.ok(filesLeftBehind.length > 0, "recovery is memory-only and must not consume the tmp");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Row validation at the load boundary
+//
+// The loader used to accept any array, so a malformed `[{}]` reached the UI and crashed it at
+// `item.item_id.slice`. A draft row is also the only pointer to a staged photo, so the loader
+// repairs a row it can identify rather than dropping it — dropping would orphan the file.
+// ---------------------------------------------------------------------------------------------
+
+test("malformed_rows_never_reach_the_screen", { timeout: TIMEOUT }, async () => {
+  const storage = freshStorage();
+  removeLocalStorage();
+  state.files.set(PATH, JSON.stringify([{}, null, 42, "x", { item_id: "" }]));
+
+  // No row has a usable id: nothing renderable, but no throw either.
+  assert.deepEqual(await storage.loadDraftItems(), []);
+});
+
+test("a_row_without_item_id_is_dropped_and_the_rest_kept", { timeout: TIMEOUT }, async () => {
+  const storage = freshStorage();
+  removeLocalStorage();
+  state.files.set(PATH, JSON.stringify([{ id: "legacy" }, item("kept")]));
+
+  assert.deepEqual(await storage.loadDraftItems(), [item("kept")]);
+});
+
+test("an_identifiable_row_is_repaired_not_dropped", { timeout: TIMEOUT }, async () => {
+  const storage = freshStorage();
+  removeLocalStorage();
+  state.files.set(
+    PATH,
+    JSON.stringify([
+      {
+        item_id: "damaged",
+        status: "banana", // not a JobState
+        capture_mode: "triple", // not single|batch
+        job_latency_ms: -5,
+        prettify_latency_ms: "slow",
+        on_model_urls: "not-an-array",
+        blocked_by_quota: "yes",
+      },
+    ]),
+  );
+
+  assert.deepEqual(await storage.loadDraftItems(), [
+    {
+      item_id: "damaged",
+      status: "queued",
+      capture_mode: "single",
+      job_latency_ms: 0,
+      prettify_latency_ms: 0,
+      attrs_latency_ms: 0,
+      on_model_urls: [],
+      blocked_by_quota: false,
+    },
+  ]);
+});
+
+test("localstorage_rows_are_validated_too", { timeout: TIMEOUT }, async () => {
+  const storage = freshStorage();
+  state.documentDirectory = null;
+  installLocalStorage({ [KEY]: JSON.stringify([{ item_id: "ok" }, {}]) });
+
+  const loaded = await storage.loadDraftItems();
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].item_id, "ok");
 });
