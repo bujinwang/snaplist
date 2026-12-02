@@ -4,6 +4,17 @@
 `mask_source`-prefix-only interpretation of E0-T1 / E1-T4 · **Does not supersede:** the
 `hand` prefix, the E0-T1 "zero synthetic placeholders" rule, or the copyright freeze.
 
+> **STATUS UPDATE 2026-11-12 — §0's present-tense claim below is now historical.** When this
+> ADR was written the register held 20 `pending` slots with the threshold `UNSET`. Since then
+> the 20 masks were re-made and point-reviewed and the edit-distance threshold was decided
+> (PRs #15/#16/#17), so the register is **20/20 reviewed**, the threshold is **SET**, and
+> **U1 is MET** — `python -m evals.tools.validate_point_reviews` and the live `evals.run
+> --suite vision` report both say so. **What is unchanged:** `gates_report` is still a
+> non-blocking report step (that depends on **U2/U3**, not U1), `validate_point_reviews` exit 0
+> still means only "register structurally valid", and this ADR still does not pre-adjudicate
+> the IoU semantics. The §0 text and §"Nothing in §0 changes" are left verbatim as the
+> 2026-11-08/09 record.
+
 ---
 
 ## 0. Read this first — this ADR does NOT unblock anything

@@ -1511,6 +1511,12 @@ Upgrade to a blocking gate — **all three must hold simultaneously**, each mech
   checkout all 20 slots are `pending`, `0/20` point-reviewed and the threshold is `UNSET`, so
   **U1 is UNMET**, E1-T4 stays blocked, E2 must not start and `gates_report` remains a
   non-blocking report step.
+  **Superseded 2026-11-12 (the sentence above is the 2026-11-08 record).** The masks were
+  re-made and point-reviewed with the threshold decided (PRs #15/#16/#17), so the register is
+  now **20/20 reviewed**, the threshold is **SET**, and **U1 is MET**; `gates_report` nonetheless
+  stays a non-blocking report step because **U2 and U3 are still unmet** (the baseline is
+  deliberately empty and `cost.md` is unmeasured — see the two bullets below). U1 alone never
+  closed this residual; the three-condition test in the next paragraph is what does.
 * **U2 — the baseline is filled on purpose.** `infra/ci/gates/baseline.json` is populated via
   `--update-baseline` (if the references are still machine-sourced, that requires an explicit
   `--allow-machine-references` plus a recorded audit note), and `metrics` is non-empty.

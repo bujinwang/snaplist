@@ -1355,6 +1355,12 @@ must be re-made under the new rules with the review recorded in
 edit-distance threshold `UNSET`, so U1 is UNMET, E1-T4's hand-mask gate stays open and E2 must
 not start. `evals/mask_provenance.py` is now the single source of truth for all four consumers;
 `python -m evals.tools.validate_point_reviews` exit 0 means only "register structurally valid".
+
+*Superseded 2026-11-12 (the paragraph above is the 2026-11-08 record):* the masks were re-made
+and point-reviewed with the threshold decided (PRs #15/#16/#17), so the register is now **20/20
+reviewed**, the threshold is **SET**, and **U1 is MET**. `validate_point_reviews` exit 0 still
+means only "register structurally valid" — U1 MET is a structural verdict from that ledger, not
+an adjudication of BiRefNet quality.
 The IoU semantics after the re-make belong to a follow-up ticket.
 
 ---
