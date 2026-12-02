@@ -16,9 +16,10 @@ product feature was implemented (no segment/prettify/vton algorithm, no endpoint
 > **Corrected 2026-12-02 — the `apps/web` and remaining `apps/mobile` rows are also the
 > 2026-10-28 state.** `apps/web/index.html` is no longer a static placeholder: it is the real
 > E7-T5 landing page landed in `16c4242` (`apps/web/index.html`, 362 lines); the checkout CTAs
-> are still placeholders (`apps/web/index.html:310,323`). PR #59's landing-page polish is
-> **not** on `origin/master` (`git log origin/master` shows no #59 merge), so the page is the
-> E7-T5 version, not a placeholder. `apps/mobile` is no longer "single screen, no navigation":
+> are still placeholders (`apps/web/index.html:310,323`). PR #59's landing-page polish (honest
+> claims, placeholder CTAs, `apps/web/check_claims.py`) merged 2026-12-02, so the served page
+> carries those corrections too (check current with `git log origin/master`).
+> `apps/mobile` is no longer "single screen, no navigation":
 > the five top-level routes are defined in `src/navigation/NavContext.tsx:9` and switched in
 > `App.tsx:90-102`; `Paywall` is a card rendered from Capture/Export/OnModel
 > (`apps/mobile/src/screens/Capture.tsx:35,285`, `Export.tsx:36,208`, `OnModel.tsx:30,96`).
