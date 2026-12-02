@@ -77,19 +77,16 @@ def merge_account(
         )
     repository = web.repository_of(request)
 
-    # Idempotency first: if this anonymous account already merged, return the recorded target
-    # and move nothing. A retry (or a client that lost the first response) must not re-run the
-    # UPDATEs, and the recorded target — not the freshly supplied token — is authoritative, so
-    # a second merge cannot quietly redirect rows to a different account.
-    already = repository.get_merge_target(caller.user_id)
-    if already is not None:
-        return MergeResponse(merged_into=str(already), items_moved=0)
-
+    # The merge is made race-safe by the repository, not by a read here: `merge_anonymous_account`
+    # atomically claims the merge (`... where merged_into is null`) and returns the *recorded*
+    # target, which is authoritative. A retry, or a concurrent second merge that loses the race,
+    # gets the first target back with `items_moved: 0` and moves nothing — so the record and the
+    # rows can never disagree, and a second merge cannot redirect rows to a different account.
     try:
         with repository.transaction():
-            moved = repository.merge_anonymous_account(
+            recorded, moved = repository.merge_anonymous_account(
                 anonymous_user_id=caller.user_id, target_user_id=target.user_id
             )
     except RepositoryError as exc:
         raise errors.bad_request(str(exc), details={"reason": "merge_refused"}) from exc
-    return MergeResponse(merged_into=str(target.user_id), items_moved=moved)
+    return MergeResponse(merged_into=str(recorded), items_moved=moved)

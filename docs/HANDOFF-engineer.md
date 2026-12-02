@@ -2313,16 +2313,23 @@ logged merge, now real:
 - `events.subject` is **not** rewritten (ADR-008 append-only history; the `anon_` prefix is a
   fact about when the row was emitted — reports join on the uuid suffix).
 - Idempotent and authoritative: a replay returns the recorded target and `items_moved: 0`, and
-  cannot redirect rows to a different account.
+  cannot redirect rows to a different account. This is enforced by an **atomic claim** in the
+  repository (`... on conflict do update set merged_into = excluded.merged_into where
+  profiles.merged_into is null`), not by a read in the router. A code review caught that the
+  original check-then-act (pre-read in the router, unconditional upsert in the repository) let
+  two concurrent merges with different targets both move rows and both re-stamp `merged_into`,
+  so the record could name a target the rows never reached. Now the loser of the race gets the
+  first target back with `items_moved: 0`; `merge_anonymous_account` returns
+  `(recorded_target, moved)` and the router reports the recorded one.
 
 Both backends implement it (`SqliteRepository`, `PostgresRepository`), proven by the
 parametrized suite. The **in-place conversion** path (ADR-003 §3, `updateUser`) still needs no
 API call and no row movement — it is the common case; the merge is only the reinstall-into-an-
 existing-account path.
 
-**Verified (this change):** `ruff check apps/api` clean; API suite **444 passed / 1 skipped**
-(SQLite) and **676 passed / 4 skipped** with `SNAPLIST_TEST_PG` set (both backends), including
-18 new tests. Mutations proven red before restore: skipping asymmetric verification (3 tests
-red), accepting `HS256` with no secret (1 red), omitting `items` from the merge loop (1 red),
-omitting the `merged_into` record (2 red — the first idempotency test could not tell "recorded"
-from "rows already moved", so a second test was added to close that gap).
+**Verified (this change):** `ruff check apps/api` clean; API suite **447 passed / 1 skipped**
+(SQLite) and PG-parametrized merge/auth **49 passed** (both backends). Mutations proven red
+before restore: skipping asymmetric verification (3 tests red), accepting `HS256` with no
+secret (1 red), omitting `items` from the merge loop (1 red), omitting the `merged_into`
+record (2 red), and — for the race fix — dropping the `where merged_into is null` predicate
+(2 red, including the new concurrent-different-target test).
