@@ -181,11 +181,18 @@ export interface DraftItem {
   status: JobState;
   reason_code?: ReasonCode;
   attributes?: ItemAttributes;
+  /**
+   * ISO timestamp of the shutter tap (E6-T4). Persisted so a live job that completes after a
+   * relaunch still has a real start point for `prettify_latency_ms`; `created_at` is written
+   * after the photo is persisted and hashed, so it is NOT the shutter. Mock captures leave it
+   * unset and keep their simulated latencies.
+   */
+  shutter_at?: string;
   /** Server-side job latency (ms) — carried on `prettify_approved`. */
   job_latency_ms: number;
-  /** Client shutter→image-on-screen latency (ms). */
+  /** Client shutter→image-available latency (ms) — see `liveFlow.liveLatencies`. */
   prettify_latency_ms: number;
-  /** Client attributes-rendered latency (ms). */
+  /** Client attributes-available latency (ms) — see `liveFlow.liveLatencies`. */
   attrs_latency_ms: number;
   on_model_state: OnModelState;
   on_model_urls: string[];

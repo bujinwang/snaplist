@@ -50,6 +50,7 @@ import {
   errorMessage,
   idempotencyKeyFor,
   jobLatencyMs,
+  liveLatenciesForJob,
   nextLiveStep,
   reconcileCreate,
   retryDraft,
@@ -57,6 +58,7 @@ import {
   withJobDone,
   withJobFailed,
   withJobRunning,
+  withLiveLatencies,
   withQuotaBlock,
   withUploadFailure,
   withUploadSuccess,
@@ -93,6 +95,7 @@ interface DraftsState {
     mode: "single" | "batch",
     batchIndex?: number,
     cameraUri?: string,
+    shutterAt?: string,
   ) => Promise<CaptureResult>;
   retry: (itemId: string) => void;
   patchAttributes: (
@@ -375,7 +378,17 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
             return;
           }
           const latency = jobLatencyMs(job);
-          updateItem(itemId, (it) => withJobDone(it, attributes, latency));
+          // E6-T4 emission duty: the live pipeline must measure the CLIENT interval too.
+          // `job_latency_ms` above is server-side; `prettify_latency_ms` / `attrs_latency_ms`
+          // are shutter → this response (see `liveLatencies` for what is and is not included).
+          // `nowMs` is only used when the job row has no usable `finished_at`; it is read
+          // before the state update so the measurement is this completion, not a later render.
+          const nowMs = Date.now();
+          const draftBefore = itemsRef.current.find((it) => it.item_id === itemId);
+          const liveLatencies = liveLatenciesForJob(draftBefore?.shutter_at, job, nowMs);
+          updateItem(itemId, (it) =>
+            withLiveLatencies(withJobDone(it, attributes, latency), liveLatencies),
+          );
           return;
         }
 
@@ -469,6 +482,7 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
       mode: "single" | "batch",
       batchIndex?: number,
       cameraUri?: string,
+      shutterAt?: string,
     ): Promise<CaptureResult> => {
       const id = newItemId();
 
@@ -488,7 +502,14 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
       }
 
       if (hasApi) {
-        const item = createDraftItem(mode, batchIndex, id, seed);
+        // E6-T4: the shutter instant is the start of `prettify_latency_ms`. It is passed in
+        // from the screen (taken before `takePictureAsync`), so the camera's own capture time
+        // is part of the measurement. A caller that cannot supply one falls back to "now",
+        // which understates by the camera time but never invents a start in the past.
+        const item = createDraftItem(mode, batchIndex, id, {
+          ...seed,
+          shutter_at: shutterAt ?? new Date().toISOString(),
+        });
         commit([item, ...itemsRef.current]);
         if (!onlineRef.current) return { quotaExceeded: false, itemId: id };
 
