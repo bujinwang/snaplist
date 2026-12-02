@@ -399,6 +399,49 @@ test("noImportsFromTestDoubles", () => {
 /** A static ESM import of expo-file-system, which is what Metro can follow. */
 const STATIC_EXPO_FILE_SYSTEM_IMPORT = /\bfrom\s+["']expo-file-system["']/;
 
+/** A static ESM import of AsyncStorage, which is what makes the adapter real on native. */
+const STATIC_ASYNC_STORAGE_IMPORT =
+  /\bfrom\s+["']@react-native-async-storage\/async-storage["']/;
+
+/** `createClient(...)` must be handed the adapter, or `persistSession` is a no-op on native. */
+const SUPABASE_STORAGE_OPTION = /\bstorage\s*:\s*supabaseSessionStorage\b/;
+
+test("sessionStorageImportsAsyncStorageStatically", () => {
+  // E6-T1's fix rests on the same property E6-T5's did: a static import Metro can follow. A
+  // runtime lookup would throw, the catch in `createSupabaseClient` would swallow it, and the
+  // app would fall back to a fresh anonymous subject every launch — the original bug, hidden.
+  assert.ok(
+    STATIC_ASYNC_STORAGE_IMPORT.test(
+      'import AsyncStorage from "@react-native-async-storage/async-storage";',
+    ),
+  );
+  assert.ok(!STATIC_ASYNC_STORAGE_IMPORT.test('const moduleName = "async-storage";'));
+
+  const sessionPath = join(srcRoot, "auth", "sessionStorage.ts");
+  const content = readFileSync(sessionPath, "utf8");
+  assert.match(
+    content,
+    STATIC_ASYNC_STORAGE_IMPORT,
+    `${rel(sessionPath)} must import AsyncStorage statically`,
+  );
+});
+
+test("supabaseClientReceivesTheStorageAdapter", () => {
+  // Fixtures first: the pattern must discriminate before it is trusted on the real file.
+  assert.ok(SUPABASE_STORAGE_OPTION.test("auth: { persistSession: true, storage: supabaseSessionStorage },"));
+  assert.ok(!SUPABASE_STORAGE_OPTION.test("auth: { persistSession: true },"));
+
+  const authPath = join(srcRoot, "auth", "AuthProvider.tsx");
+  const content = readFileSync(authPath, "utf8");
+  assert.match(
+    content,
+    SUPABASE_STORAGE_OPTION,
+    `${rel(authPath)} must pass \`storage: supabaseSessionStorage\` to createClient, or ` +
+      "persistSession silently falls back to memory on native and the anonymous subject is " +
+      "re-created on every launch",
+  );
+});
+
 test("storageImportsExpoFileSystemStatically", () => {
   // The fix for E6-T5, pinned at the source level. This does NOT prove the module
   // reaches the Metro graph (only `expo export` can), but it does fail the moment

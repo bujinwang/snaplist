@@ -13,6 +13,56 @@ Scope rule: stay in `apps/mobile/`. Reads `packages/shared` vocabulary and the A
 - Analytics emitter (`src/lib/analytics.ts`) with the frozen vocabulary, including
   `subscription_started`. Dev loud-fail on malformed events; no-op/console in mock mode.
 
+**Session persistence (E6-T1 follow-up — anonymous identity survives a relaunch)**
+
+- **Bug fixed.** supabase-js defaults `persistSession: true` but persists through
+  `localStorage`, which RN does not have; it then falls back to an in-memory adapter, so every
+  native launch minted a new `anon_<uuid>` — new items, new quota, new analytics subject.
+  `createClient` now receives `auth.storage: supabaseSessionStorage` (AsyncStorage), so the
+  persisted session is restored. Launch reads it with `getSession()` (no network round trip, so
+  it works offline); `signInAnonymously()` runs only when there is genuinely no stored session.
+- **Mock mode persists too.** `src/auth/sessionStorage.ts` stores the fallback identity in one
+  versioned JSON document under `snaplist.anon-subject.v1` in the same AsyncStorage. On launch
+  it is read back; a fresh uuid is generated only when nothing valid is stored, and is written
+  before it is returned. Resolution is single-flight per process (StrictMode double-mount).
+- **Offline relaunch.** When Supabase cannot answer (offline, or no session and sign-in
+  fails), the durable local identity is used rather than minting a new one. When Supabase does
+  answer, the local copy is refreshed with that id and `is_anonymous`, so an offline next
+  launch still shows the same id and the right `anon_`/`usr_` prefix.
+- **ADR-003 preserved.** Anonymous first, no email required anywhere. Identification keeps the
+  user id and only flips the prefix (`subjectFor`), and the identified state is now persisted so
+  a relaunch stays `usr_<same id>`. Mock `signInWith*` read the id from `userIdRef` rather than
+  the render's state, so a callback captured by a memoized child cannot extend a stale identity.
+  Sign-out deliberately starts a new anonymous id and persists it.
+- **Web.** AsyncStorage's web shim is `localStorage` under the same `sb-…-auth-token` key
+  supabase-js used before, so existing web sessions are read back, not orphaned. No change to
+  the session key.
+- **Draft keying — deliberate, unchanged.** `snaplist.drafts.v1` stays one document, not keyed
+  by subject. Before this ticket the subject changed every launch, so a per-subject key would
+  have orphaned the queue each time; now it is stable. The only same-device subject change left
+  is explicit sign-out, and keeping the seller's unexported photos is the E6-T5 DoD. Re-keying
+  would need a migration and a contract change for a case outside v1's threat model. Rationale
+  is recorded at the top of `src/offline/storage.ts`. No existing drafts are orphaned.
+- **Tests.** `test/session-storage.test.mjs` (22 cases) runs the real compiled module against a
+  storage double: stored-not-regenerated, exactly-one-on-first-launch, corrupt/absent degrades
+  to a fresh id, read/write failures never reject, identification keeps the id, the read-only
+  `peekLocalSubject` probe (never generates, never writes, null on corrupt), plus the real
+  `@supabase/supabase-js` restoring a session *with* the adapter and losing it *without*.
+  `test/static-guards.test.mjs` pins the static AsyncStorage import and the `storage:` option.
+- **Second launch-path bug, found in review (2026-12-01).** The first cut called
+  `signInAnonymously()` whenever `getSession()` returned null — but that is also what an
+  *expired or revoked* session looks like on a live relaunch, not just a first launch. It would
+  mint a new anonymous user and `persist` would overwrite the stored id: the same "new identity,
+  new items, new quota" failure the ticket exists to remove, on a different trigger. The launch
+  path now asks `peekLocalSubject` (a read-only probe) whether this install already has an
+  identity, and continues as that seller instead of minting one. `signInAnonymously()` runs only
+  when the probe finds nothing — a genuine first launch. Pinned by the four `peek_*` tests,
+  proven red by mutating the probe to return a fabricated id (4 failures), then restored.
+- **Unverified.** Device-level force-quit (no emulator here) — the persistence *logic* is
+  proven, not the OS flush. `npx expo export` could not run in this worktree because its
+  `@babel/runtime` symlink points at a path outside the worktree (pre-existing environment
+  issue, unrelated to this change); run it from the main checkout before release.
+
 ## E6-T2 — Capture (single item) — updated 2026-12-01
 
 `expo-camera@15.0.16` is installed (SDK 51). The screen now takes a **real** photo when the device
