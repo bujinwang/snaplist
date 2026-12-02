@@ -66,6 +66,49 @@ export function nextLiveStep(draft: DraftItem): LiveStep {
   return "create";
 }
 
+/**
+ * What a retry means, per failure point.
+ *
+ * A job that already ran and failed is terminal: polling the same job can only return the
+ * same failure. The honest retry is a **new item** — clear the server ids and mint a new
+ * idempotency key, so the next create is a fresh item with its own quota unit (the failed
+ * job refunded the unit it spent). Reusing the old key would replay the original create and
+ * hand back the very job that failed.
+ *
+ * A failure *before* the job ran (create request lost, upload transport failed) is the
+ * opposite: keep the stored key and server ids, so replaying the create recovers the original
+ * item and a fresh signed URL instead of spending a second unit.
+ *
+ * Mock mode keeps its old meaning — rerun the simulated pipeline — because there is no
+ * server job to distinguish.
+ */
+export function retryDraft(draft: DraftItem, live: boolean): DraftItem {
+  const reprocessAsNewItem =
+    live &&
+    draft.status === "failed" &&
+    draft.upload_state === "uploaded" &&
+    Boolean(draft.server_item_id) &&
+    Boolean(draft.server_job_id);
+  return {
+    ...draft,
+    status: "queued",
+    reason_code: undefined,
+    retry_count: draft.retry_count + 1,
+    blocked_by_quota: false,
+    last_error: undefined,
+    ...(reprocessAsNewItem
+      ? {
+          server_item_id: undefined,
+          server_job_id: undefined,
+          // "failed" (not "uploaded") sends the live pipeline down the create path; the
+          // fresh key ensures that create is a new item, not an idempotent replay.
+          upload_state: "failed" as const,
+          idempotency_key: idempotencyKeyFor({ idempotency_key: "" }),
+        }
+      : {}),
+  };
+}
+
 /** `POST /v1/items` succeeded: record the server ids, keep the local key. */
 export function reconcileCreate(
   draft: DraftItem,

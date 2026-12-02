@@ -56,6 +56,7 @@ import {
   jobLatencyMs,
   nextLiveStep,
   reconcileCreate,
+  retryDraft,
   withCreateFailure,
   withJobDone,
   withJobFailed,
@@ -479,17 +480,7 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
   const retry = useCallback(
     (itemId: string): void => {
-      updateItem(itemId, (it) => ({
-        ...it,
-        status: "queued",
-        reason_code: undefined,
-        retry_count: it.retry_count + 1,
-        blocked_by_quota: false,
-        last_error: undefined,
-        // `upload_state` is left alone on purpose: "uploaded" means the bytes are already
-        // there (poll the job), while "failed"/"pending" makes the live pipeline replay the
-        // idempotent create for a fresh signed URL.
-      }));
+      updateItem(itemId, (it) => retryDraft(it, hasApi));
       if (!onlineRef.current) return;
       if (hasApi) void runLivePipeline(itemId);
       else void runMockPipeline(itemId);

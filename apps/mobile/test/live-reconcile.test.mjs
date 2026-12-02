@@ -61,6 +61,7 @@ const {
   jobLatencyMs,
   nextLiveStep,
   reconcileCreate,
+  retryDraft,
   withCreateFailure,
   withJobDone,
   withJobFailed,
@@ -260,6 +261,56 @@ test("resume: no server ids -> create; uploaded -> poll; pending/failed -> creat
   assert.equal(nextLiveStep(withQuotaBlock(draft())), "none");
   assert.equal(nextLiveStep(draft({ status: "done" })), "none");
   assert.equal(nextLiveStep(draft({ status: "failed" })), "none");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Retry semantics
+// ---------------------------------------------------------------------------------------------
+
+test("retry after a terminal job failure becomes a NEW item, not a re-poll of the dead job", () => {
+  const failedJob = {
+    ...withJobFailed(withUploadSuccess(reconcileCreate(draft(), CREATE)), "bad_photo"),
+  };
+  assert.equal(failedJob.status, "failed");
+  assert.equal(failedJob.upload_state, "uploaded");
+
+  const retried = retryDraft(failedJob, true);
+  assert.equal(retried.status, "queued");
+  assert.equal(retried.server_item_id, undefined, "the old server item must not be reused");
+  assert.equal(retried.server_job_id, undefined, "the failed job is terminal");
+  assert.equal(retried.upload_state, "failed", "forces the create path");
+  assert.notEqual(retried.idempotency_key, "upload-12345", "a new key is a new item");
+  assert.ok(
+    retried.idempotency_key.length >= 8 && retried.idempotency_key.length <= 200,
+    "the fresh key must satisfy the API bound",
+  );
+  assert.equal(retried.item_id, "local-1", "the local screen key is stable");
+  assert.equal(nextLiveStep(retried), "create");
+});
+
+test("retry of a create/upload failure reuses the key so the replay recovers the item", () => {
+  // Bytes never landed: the same create replay returns the same item + a fresh URL.
+  const uploadFailed = withUploadFailure(reconcileCreate(draft(), CREATE), "network");
+  const retried = retryDraft(uploadFailed, true);
+  assert.equal(retried.server_item_id, CREATE.item_id);
+  assert.equal(retried.server_job_id, CREATE.job_id);
+  assert.equal(retried.idempotency_key, "upload-12345");
+  assert.equal(retried.upload_state, "failed");
+  assert.equal(nextLiveStep(retried), "create");
+
+  // Create itself failed: no server ids, keep the key for the same recovery rule.
+  const createFailed = withCreateFailure(draft(), "transport");
+  const retriedCreate = retryDraft(createFailed, true);
+  assert.equal(retriedCreate.server_item_id, undefined);
+  assert.equal(retriedCreate.idempotency_key, "upload-12345");
+});
+
+test("retry in mock mode only rewinds the simulated pipeline", () => {
+  const failedMock = draft({ status: "failed", reason_code: "bad_photo" });
+  const retried = retryDraft(failedMock, false);
+  assert.equal(retried.status, "queued");
+  assert.equal(retried.reason_code, undefined);
+  assert.equal(retried.idempotency_key, "upload-12345");
 });
 
 // ---------------------------------------------------------------------------------------------
