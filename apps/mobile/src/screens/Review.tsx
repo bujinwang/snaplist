@@ -33,7 +33,7 @@ import { useDrafts } from "../offline/DraftsProvider";
 import { useNav } from "../navigation/NavContext";
 import { failureCopy } from "../lib/failureCopy";
 import { applyHumanConfirmation } from "../lib/attributes";
-import { capColors, eventItemId } from "../lib/liveFlow";
+import { attrsLatencyMs, capColors, eventItemId } from "../lib/liveFlow";
 import {
   CONDITIONS,
   DraftItem,
@@ -48,6 +48,7 @@ import {
   defaultAttributes,
 } from "../lib/mockData";
 import { track } from "../lib/analytics";
+import { hasApi } from "../lib/env";
 
 type EnumKey = "category" | "pattern" | "fit" | "condition";
 type MultiKey = "colors" | "material";
@@ -220,14 +221,20 @@ function ReviewItem(props: { item: DraftItem }): JSX.Element {
   const decide = (
     decision: "approve" | "retry" | "remove_bg_waitlist",
   ): void => {
+    // `attrs_latency_ms` is "approve tap -> attributes screen interactive" (METRICS.md). In
+    // this app the attributes are already on screen before the tap, so it measures the tiny
+    // state update the tap triggers — NOT the pipeline's discovery wait, which lives in
+    // `prettify_latency_ms`. The two must not be the same number: tool time sums them.
+    const tapAt = Date.now();
+    setDecided(decision);
+    const attrsMs = attrsLatencyMs(tapAt, Date.now());
     track("prettify_approved", {
       item_id: eventItemId(item),
       decision,
       job_latency_ms: item.job_latency_ms,
       prettify_latency_ms: item.prettify_latency_ms,
-      attrs_latency_ms: item.attrs_latency_ms,
+      attrs_latency_ms: hasApi ? attrsMs : item.attrs_latency_ms,
     });
-    setDecided(decision);
   };
 
   const openField = (field: ActiveField): void => {
