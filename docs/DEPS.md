@@ -72,6 +72,8 @@ on a checkout with neither the group nor the weights.
 | typescript | 5.3.3 (`apps/mobile`) | Apache-2.0 | pinned by Expo SDK 51's own template; do not bump independently of Expo |
 | @types/node | 20.19.43 | MIT | types for `node:test`, `node:assert` and `process` in the shared-package tests |
 | expo | 51.0.39 | MIT | the mobile framework fixed by BRIEF.md (SDK 51 = RN 0.74, the last LTS-ish line we can pin confidently) |
+| expo-camera | 15.0.16 | MIT | the real capture surface (E6-T2): `CameraView` preview, `takePictureAsync`, torch. Pinned to the SDK 51 line; the handoff's "registry refuses tarballs" blocker was stale — the tarball fetches (verified 2026-12-01) |
+| @react-native-async-storage/async-storage | 1.23.1 | MIT | the session `storage` adapter supabase-js needs on React Native (ADR-003): without it `persistSession` silently falls back to memory and the anonymous subject is re-created on every launch. The SDK 51-compatible line |
 | expo-status-bar | 1.12.1 | MIT | status bar styling on the scaffold screen; comes from the Expo template |
 | react | 18.2.0 | MIT | peer of React Native 0.74 |
 | react-native | 0.74.5 | MIT | the renderer; version dictated by Expo SDK 51 |
