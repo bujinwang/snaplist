@@ -81,15 +81,16 @@ parity test reads).
 |---|---|---|---|---|
 | 1 | `toolchain_probe` | `python3 --version && node --version && pnpm --version && uv --version && git rev-parse HEAD` | — | blocking; prints the real toolchain versions (DoD #3) |
 | 2 | `contract_gate` | `python3 infra/ci/check_contracts.py` | — (E0-T3's own) | blocking, **before install**; fail-fast on frozen-contract drift |
-| 3 | `install` | `uv sync --frozen && pnpm install --frozen-lockfile` | `make install` | blocking; frozen, no lockfile rewrite |
-| 4 | `lint_py` | `.venv/bin/python -m ruff check .` | `make lint` (1/2) | blocking; also lints `infra/ci/*.py` |
-| 5 | `lint_ts` | `pnpm -w lint` | `make lint` (2/2) | blocking; tsc `--noEmit` |
-| 6 | `test_js` | `pnpm -w test` | `make test` (1/2) | blocking; builds `packages/shared/dist` |
-| 7 | `test_py` | `.venv/bin/python -m pytest` | `make test` (2/2) | blocking; includes parity + telemetry suites |
-| 8 | `evals` | `.venv/bin/python -m evals.telemetry --since 7d --gate --allow-inconclusive` | `make evals` | blocking; **real rc preserved**, plus a non-blocking `::warning::` when `GATE NOT EVALUATED` is printed |
-| 9 | `evals_report` | `.venv/bin/python -m evals.telemetry --since 7d` | `make evals-report` | report-only; the command itself exits 0 |
-| 10 | `gates_report` | `.venv/bin/python infra/ci/gates/regression_gate.py` ; `.venv/bin/python infra/ci/gates/cost_dashboard.py --fail-on-unmeasured` | — | NON-BLOCKING REPORT: real rc preserved; rc=2 -> ::warning::; rc=1/>=3 fail |
-| 11 | `dirty_check` | `git status --porcelain --untracked-files=all` | — | blocking; exact filename whitelist — **collapsed directory-level lines are no longer accepted**; no tracked-file pollution, no unexpected artefacts |
+| 3 | `landing_claims` | `python3 apps/web/check_claims.py` | `make claims` | blocking, **before install**; the landing page may not promise an unmeasured time or a live checkout (E7-T5) |
+| 4 | `install` | `uv sync --frozen && pnpm install --frozen-lockfile` | `make install` | blocking; frozen, no lockfile rewrite |
+| 5 | `lint_py` | `.venv/bin/python -m ruff check .` | `make lint` (1/2) | blocking; also lints `infra/ci/*.py` |
+| 6 | `lint_ts` | `pnpm -w lint` | `make lint` (2/2) | blocking; tsc `--noEmit` |
+| 7 | `test_js` | `pnpm -w test` | `make test` (1/2) | blocking; builds `packages/shared/dist` |
+| 8 | `test_py` | `.venv/bin/python -m pytest` | `make test` (2/2) | blocking; includes parity + telemetry suites |
+| 9 | `evals` | `.venv/bin/python -m evals.telemetry --since 7d --gate --allow-inconclusive` | `make evals` | blocking; **real rc preserved**, plus a non-blocking `::warning::` when `GATE NOT EVALUATED` is printed |
+| 10 | `evals_report` | `.venv/bin/python -m evals.telemetry --since 7d` | `make evals-report` | report-only; the command itself exits 0 |
+| 11 | `gates_report` | `.venv/bin/python infra/ci/gates/regression_gate.py` ; `.venv/bin/python infra/ci/gates/cost_dashboard.py --fail-on-unmeasured` | — | NON-BLOCKING REPORT: real rc preserved; rc=2 -> ::warning::; rc=1/>=3 fail |
+| 12 | `dirty_check` | `git status --porcelain --untracked-files=all` | — | blocking; exact filename whitelist — **collapsed directory-level lines are no longer accepted**; no tracked-file pollution, no unexpected artefacts |
 
 `evals` captures the gate's output to a temp file **outside the repo**, `cat`s
 it for the log, then returns the captured original rc — no pipe anywhere, so

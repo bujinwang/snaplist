@@ -36,6 +36,7 @@ set -euo pipefail
 readonly STEP_ORDER=(
   toolchain_probe
   contract_gate
+  landing_claims
   install
   lint_py
   lint_ts
@@ -64,6 +65,15 @@ step_toolchain_probe() {
 step_contract_gate() {
   _emit contract_gate 'python3 infra/ci/check_contracts.py'
   python3 infra/ci/check_contracts.py
+}
+
+# The landing page makes seller-facing claims about time, price and capability. Before this
+# step existed, `apps/web/check_claims.py` passed 9/9 locally but gated nothing: a future edit
+# could add a `<2 min` promise or a fake checkout link and merge green. Like `contract_gate` it
+# is pure standard library (no venv, no install), so it runs before `install` and fails fast.
+step_landing_claims() {
+  _emit landing_claims 'python3 apps/web/check_claims.py'
+  python3 apps/web/check_claims.py
 }
 
 step_install() {
