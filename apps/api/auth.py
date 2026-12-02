@@ -197,11 +197,12 @@ def _verify_asymmetric(
     if not isinstance(raw_keys, list) or not raw_keys:
         raise errors.unauthorized("JWKS document contains no keys.")
     kid = header.get("kid")
-    candidates = [
-        key
-        for key in raw_keys
-        if isinstance(key, dict) and (kid is None or key.get("kid") == kid)
-    ]
+    # Require a `kid` and match it exactly. Accepting a token with no `kid` would make every
+    # published key a candidate and verify against whichever one happens to work — fine today,
+    # but it would silently accept a token signed by any future key added to the set.
+    if not isinstance(kid, str) or not kid:
+        raise errors.unauthorized("JWT has no `kid`; refusing to guess which key signed it.")
+    candidates = [key for key in raw_keys if isinstance(key, dict) and key.get("kid") == kid]
     if not candidates:
         raise errors.unauthorized("JWT `kid` is not present in the JWKS.")
 
@@ -217,7 +218,14 @@ def _verify_asymmetric(
         der_signature = signature
 
     for jwk in candidates:
-        public_key = _public_key_from_jwk(jwk, algorithm)
+        # A candidate that is not a usable key (wrong kty/curve, malformed field) must be
+        # skipped, not abort the loop — otherwise one bad entry in the set would 401 a token a
+        # later good entry could verify. It still cannot forge anything: a skipped key simply
+        # verifies nothing.
+        try:
+            public_key = _public_key_from_jwk(jwk, algorithm)
+        except errors.ApiError:
+            continue
         try:
             if algorithm == "ES256":
                 public_key.verify(der_signature, signing_input, ec.ECDSA(hashes.SHA256()))
@@ -280,9 +288,16 @@ def verify_hs256_jwt(token: str, secret: str, *, now: float | None = None) -> di
 # JWKS fetching (cached). Kept out of `verify_jwt` so the crypto is testable with a document.
 # ---------------------------------------------------------------------------------------
 def _http_get_json(url: str) -> dict[str, Any]:
-    """Fetch a JSON document over HTTPS. `httpx` is imported lazily, like the VLM adapter."""
+    """Fetch a JSON document over HTTPS. `httpx` is imported lazily, like the VLM adapter.
+
+    The scheme is enforced: a JWKS is the trust root for every token, so fetching it in
+    cleartext would let anything on the path substitute keys. `http://` is refused rather than
+    silently downgraded.
+    """
     import httpx  # noqa: PLC0415
 
+    if not url.lower().startswith("https://"):
+        raise ValueError(f"JWKS URL must be https://, got {url.split(':', 1)[0]}://")
     response = httpx.get(url, timeout=10.0)
     response.raise_for_status()
     document = response.json()

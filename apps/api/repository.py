@@ -422,7 +422,9 @@ class Repository(Protocol):
 
     def get_analytics_event(self, event_id: UUID) -> EventRecord | None: ...
 
-    def merge_anonymous_account(self, *, anonymous_user_id: UUID, target_user_id: UUID) -> int: ...
+    def merge_anonymous_account(
+        self, *, anonymous_user_id: UUID, target_user_id: UUID
+    ) -> tuple[UUID, int]: ...
 
     def get_merge_target(self, user_id: UUID) -> UUID | None: ...
 
@@ -879,9 +881,10 @@ class SqliteRepository:
         with self._lock:
             return list(self._conn.execute(sql, tuple(params)).fetchall())
 
-    def _execute(self, sql: str, params: Sequence[Any] = ()) -> None:
+    def _execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        """Run a write; returns the number of affected rows (useful for conditional updates)."""
         with self._lock:
-            self._conn.execute(sql, tuple(params))
+            return self._conn.execute(sql, tuple(params)).rowcount
 
     # -- items -------------------------------------------------------------------------
     def create_item(self, *, user_id: UUID, status: str = "draft") -> ItemRecord:
@@ -1550,10 +1553,13 @@ class SqliteRepository:
         history (ADR-008) and the `anon_<uuid>` prefix is a fact about when the row was
         emitted. Reports join on the uuid suffix, which is unchanged.
 
-        Returns the number of *item* rows re-pointed, which is what the caller logs and what a
-        test asserts. Raises `RepositoryError` if the target is the source. The target's
-        existence is not checked against a row: profiles are created lazily, so the target is
-        ensured (upserted) here, and its identity was proven by a verified token upstream.
+        Returns `(recorded_target, moved)`: the account the merge is *recorded* into and the
+        number of *item* rows re-pointed by this call. The recorded target is authoritative: a
+        concurrent second merge that loses the race gets `(first_target, 0)` rather than a
+        second re-point, so the rows and `merged_into` can never disagree. Raises
+        `RepositoryError` if the target is the source. The target's existence is not checked
+        against a row: profiles are created lazily, so the target is ensured (upserted) here, and
+        its identity was proven by a verified token upstream.
         """
         if anonymous_user_id == target_user_id:
             raise RepositoryError("cannot merge an account into itself")
@@ -1563,10 +1569,28 @@ class SqliteRepository:
         # profile row yet. Ensure one exists before pointing `merged_into` at it — the FK
         # requires it, and an upsert here is exactly what the signup trigger would have done.
         self._execute(
-            "insert into profiles (user_id, plan, created_at) values (?, 'free', ?) "
+            "insert into profiles (user_id, plan, is_anonymous, created_at) "
+            "values (?, 'free', 0, ?) "
             "on conflict (user_id) do nothing",
             (str(target_user_id), now),
         )
+        # CLAIM the merge atomically. `where merged_into is null` makes this the single point
+        # that decides the winner: if another request already recorded a target, the update
+        # matches no row (rowcount 0) and this caller must NOT move anything. Without the
+        # predicate this was a check-then-act race (the read in the router is outside this
+        # transaction): two concurrent merges with different targets could both move rows and
+        # both re-stamp `merged_into`, leaving the record disagreeing with where the rows went.
+        claimed = self._execute(
+            "insert into profiles (user_id, plan, merged_into, created_at) "
+            "values (?, 'free', ?, ?) "
+            "on conflict (user_id) do update set merged_into = excluded.merged_into "
+            "where profiles.merged_into is null",
+            (str(anonymous_user_id), str(target_user_id), now),
+        )
+        if claimed == 0:
+            # Lost the race (or a replay): report the recorded target, move nothing.
+            recorded = self.get_merge_target(anonymous_user_id)
+            return (recorded if recorded is not None else target_user_id), 0
         item_rows = self._query(
             "select id from items where user_id = ?", (str(anonymous_user_id),)
         )
@@ -1576,13 +1600,7 @@ class SqliteRepository:
                 f"update {table} set user_id = ? where user_id = ?",  # noqa: S608 - fixed names
                 (str(target_user_id), str(anonymous_user_id)),
             )
-        self._execute(
-            "insert into profiles (user_id, plan, merged_into, created_at) "
-            "values (?, 'free', ?, ?) "
-            "on conflict (user_id) do update set merged_into = excluded.merged_into",
-            (str(anonymous_user_id), str(target_user_id), now),
-        )
-        return moved
+        return target_user_id, moved
 
 
 class PostgresRepository:
@@ -2254,21 +2272,38 @@ class PostgresRepository:
             return None
         return UUID(str(rows[0]["merged_into"]))
 
-    def merge_anonymous_account(self, *, anonymous_user_id: UUID, target_user_id: UUID) -> int:
+    def merge_anonymous_account(
+        self, *, anonymous_user_id: UUID, target_user_id: UUID
+    ) -> tuple[UUID, int]:
         """Postgres half of ADR-003's merge. Same contract as the SQLite implementation.
 
         `usage_events.item_id` / `job_id` are `on delete set null`, not ownership, so only the
         `user_id` column moves there; the ledger's units follow the account that paid for them.
+
+        The merge is claimed atomically via `... where profiles.merged_into is null`; a loser
+        (or replay) reports the recorded target and moves nothing. See the SQLite docstring for
+        why the claim, not the router's pre-read, is what makes the merge race-safe.
         """
         if anonymous_user_id == target_user_id:
             raise RepositoryError("cannot merge an account into itself")
         # Ensure the target has a profile row before `merged_into` references it (FK + lazy
         # profile creation). The target's identity was proven by its verified token upstream.
         self._execute(
-            "insert into profiles (user_id, plan, created_at) values (%s, 'free', now()) "
+            "insert into profiles (user_id, plan, is_anonymous, created_at) "
+            "values (%s, 'free', false, now()) "
             "on conflict (user_id) do nothing",
             (str(target_user_id),),
         )
+        claimed = self._execute(
+            "insert into profiles (user_id, plan, merged_into, created_at) "
+            "values (%s, 'free', %s, now()) "
+            "on conflict (user_id) do update set merged_into = excluded.merged_into "
+            "where profiles.merged_into is null",
+            (str(anonymous_user_id), str(target_user_id)),
+        )
+        if claimed == 0:
+            recorded = self.get_merge_target(anonymous_user_id)
+            return (recorded if recorded is not None else target_user_id), 0
         rows = self._query(
             "select count(*) as n from items where user_id = %s", (str(anonymous_user_id),)
         )
@@ -2278,13 +2313,7 @@ class PostgresRepository:
                 f"update {table} set user_id = %s where user_id = %s",  # noqa: S608 - fixed names
                 (str(target_user_id), str(anonymous_user_id)),
             )
-        self._execute(
-            "insert into profiles (user_id, plan, merged_into, created_at) "
-            "values (%s, 'free', %s, now()) "
-            "on conflict (user_id) do update set merged_into = excluded.merged_into",
-            (str(anonymous_user_id), str(target_user_id)),
-        )
-        return moved
+        return target_user_id, moved
 
 
 def build_repository(database: str | Path | None = None) -> SqliteRepository | PostgresRepository:
