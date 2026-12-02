@@ -13,6 +13,21 @@ product feature was implemented (no segment/prettify/vton algorithm, no endpoint
 > `Paywall`, `Drafts`) behind `src/navigation/NavContext.tsx`, not a single screen. The dated
 > transcripts below are left verbatim.
 
+> **Corrected 2026-12-02 — the `apps/web` and remaining `apps/mobile` rows are also the
+> 2026-10-28 state.** `apps/web/index.html` is no longer a static placeholder: it is the real
+> E7-T5 landing page landed in `16c4242` (`apps/web/index.html`, 362 lines); the checkout CTAs
+> are still placeholders (`apps/web/index.html:310,323`). PR #59's landing-page polish (honest
+> claims, placeholder CTAs, `apps/web/check_claims.py`) merged 2026-12-02, so the served page
+> carries those corrections too (check current with `git log origin/master`).
+> `apps/mobile` is no longer "single screen, no navigation":
+> the five top-level routes are defined in `src/navigation/NavContext.tsx:9` and switched in
+> `App.tsx:90-102`; `Paywall` is a card rendered from Capture/Export/OnModel
+> (`apps/mobile/src/screens/Capture.tsx:35,285`, `Export.tsx:36,208`, `OnModel.tsx:30,96`).
+> `expo-camera` 15.0.16 is installed (`apps/mobile/package.json:20`,
+> `apps/mobile/app.json:13-17`), and live mode is wired when `API_BASE` is set
+> (`apps/mobile/src/lib/apiCore.ts:466-501`). The §1 `Marketing stub` row and the §3 `apps/web` /
+> `apps/mobile` rows are left verbatim.
+
 ---
 
 ## 1. What shipped
