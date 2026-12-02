@@ -16,7 +16,7 @@ PNPM ?= $(shell command -v pnpm 2>/dev/null || echo $(HOME)/.local/bin/pnpm)
         cost-report onboarding-latency onboarding-latency-device retention retention-execute \
         golden golden-provisional masks-provisional seg-iou seg-iou-golden \
         golden-proposals fetch-models fetch-sdxl \
-        install-sdxl dev dev-web dev-mobile contract clean
+        install-sdxl dev dev-web dev-mobile contract claims clean
 
 MODEL_DIR ?= $(if $(SNAPLIST_MODEL_DIR),$(SNAPLIST_MODEL_DIR),$(HOME)/.cache/snaplist/models)
 U2NET_SHA256 := 8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491
@@ -222,6 +222,11 @@ dev-mobile:
 
 contract:
 	$(PY) -c "import apps.api.schemas as s; print(sorted(s.ItemAttributes.model_fields))"
+
+# E7-T5: the landing page may not promise an unmeasured time or a live checkout.
+# Runs in CI as `landing_claims`, before `install` (pure stdlib, no venv needed).
+claims:
+	python3 apps/web/check_claims.py
 
 clean:
 	rm -rf .venv node_modules dist .pytest_cache .ruff_cache packages/shared/dist
