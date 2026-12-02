@@ -490,3 +490,27 @@ test("liveModeNoLongerSendsTheRetiredFixture", () => {
   const hits = offenders(/FIXTURE_(JPEG_)?(BASE64|SHA256|BYTE_SIZE|CONTENT_TYPE|FILENAME)/);
   assert.deepEqual(hits, [], `retired fixture constants referenced:\n${hits.join("\n")}`);
 });
+
+test("aFailedBatchRowNamesWhichItemFailed", () => {
+  // E6-T6 DoD: "a per-item failure ... is visible per row (which item, which reason_code ->
+  // §6 copy, retry offered)". In a five-shot batch, five identical failure boxes with no
+  // `#N` are indistinguishable — the seller cannot tell which shot the Retry button retries.
+  // The other three row branches already render `{label}`; the failed branch is the one where
+  // identity matters most, so it is the one this guard pins.
+  const capture = readFileSync(join(srcRoot, "screens", "Capture.tsx"), "utf8");
+
+  const start = capture.indexOf('if (item.status === "failed"');
+  assert.ok(start !== -1, "Capture.tsx must have a failed-row branch");
+  // Bound the slice to this branch so a `{label}` in another row cannot satisfy it. The
+  // boundary must be the NEXT branch's `if (` — `item.blocked_by_quota` also appears inside
+  // this branch's own condition (`!item.blocked_by_quota`), so matching that string alone
+  // would truncate the slice before the label.
+  const rest = capture.slice(start + 1);
+  const nextBranch = rest.indexOf("if (item.blocked_by_quota)");
+  const body = nextBranch === -1 ? capture.slice(start) : rest.slice(0, nextBranch);
+  assert.match(
+    body,
+    /failLabel[\s\S]*\{label\}/,
+    "the failed-row branch must render the batch `label` (`#N`) so the seller knows which item failed",
+  );
+});

@@ -373,6 +373,11 @@ function CaptureRow(props: {
     const copy = failureCopy(item.reason_code);
     return (
       <View style={styles.rowFail}>
+        {/* E6-T6 DoD: a per-item failure must say WHICH item failed. In a batch this is the
+            only thing that ties the failure to the photo the seller just took; without it five
+            rows read as five identical "we could not use this photo" boxes. The retry below
+            retries this row, so the label is what tells the seller which shot they are fixing. */}
+        {label ? <Text style={styles.failLabel}>{label}</Text> : null}
         <Text style={styles.failTitle}>{copy.title}</Text>
         <Text style={styles.failBody}>{copy.body}</Text>
         <Pressable
@@ -575,6 +580,12 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: "#E6E3DD",
+  },
+  failLabel: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#6B6B6B",
+    marginBottom: 2,
   },
   failTitle: {
     fontSize: 14,

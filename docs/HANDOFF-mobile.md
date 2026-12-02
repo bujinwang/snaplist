@@ -169,6 +169,16 @@ committed config. Nothing in `metro.config.js` was committed.
 - A per-item failure is a first-class row (which item, §6 copy, Retry) and never aborts the others;
   partial success is the normal state.
 - `upload_started` carries `capture_mode: "batch"` and `batch_index`.
+- **DoD gap fixed (2026-12-02).** The failed-row branch rendered the §6 copy and Retry but
+  **not** the `#N` batch label the other three branches show — so five failed shots in a batch
+  were five identical boxes, and the seller could not tell which one Retry retried. That is
+  exactly the "which item" the ticket's DoD names. The label is now rendered above the copy;
+  pinned by `static-guards.test.mjs::aFailedBatchRowNamesWhichItemFailed`, proven red by
+  removing the label, then restored.
+- **Still not device-verified:** the E6-T6 acceptance is "shoot 5, kill the app mid-batch,
+  relaunch, paste the queue state". The queue/partial-success logic is exercised by the draft
+  provider's tests and the storage contract, but a real kill-and-relaunch on a device is not
+  possible here (same limitation as E6-T1's force-quit).
 
 ## Verification output (real)
 
