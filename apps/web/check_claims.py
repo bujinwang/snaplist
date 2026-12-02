@@ -56,6 +56,17 @@ BANNED_PHRASES = [
     "list 30 items an hour",
 ]
 
+# Plan claims that contradict the shipped server. The server meters free items at ENQUEUE,
+# 3 per CALENDAR MONTH (`apps/api/settings.py:free_items_per_month`, `apps/api/usage.py`
+# `period_for` — refunded only on a terminal job failure), and ADR-003 requires identity at
+# first export. So "successful exports", "does not expire" and "no account required" are all
+# false as written; the honest wording is "items a month".
+BANNED_PLAN_PHRASES = [
+    "successful export",
+    "does not expire",
+    "no account required",
+]
+
 # Fabricated social proof / dark-pattern copy banned by ONBOARDING §4.1.
 BANNED_SOCIAL_PROOF = [
     "join 10,000",
@@ -165,6 +176,17 @@ def main() -> int:
         failures.append(f"banned time promise(s) present: {hit_banned}")
     else:
         passes.append("no banned per-item time promise in page text")
+
+    # 2b. Plan claims must match the shipped metering (enqueue, calendar month, identity at
+    # first export). "successful exports" / "does not expire" / "no account required" are the
+    # false forms this rule exists to keep out.
+    hit_plan = sorted(
+        {p for p in BANNED_PLAN_PHRASES for target in scan_targets if p in target}
+    )
+    if hit_plan:
+        failures.append(f"plan claim(s) contradict the server: {hit_plan}")
+    else:
+        passes.append("plan claims match the server's enqueue-per-month metering")
 
     # 3. The honest line carries its ASSUMPTION/not-measured status.
     #    Look at the hero and the honest section: require at least one status
