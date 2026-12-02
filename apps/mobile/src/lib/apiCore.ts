@@ -11,6 +11,8 @@
  *   - `GET  /v1/items/{id}` -> `AssetPack` (five keys)
  *   - `PATCH /v1/items/{id}/attributes` -> `ItemAttributes`
  *   - `GET  /v1/usage`      -> `Usage`
+ *   - `POST /v1/exports`    -> `ExportBatchResponse` (`apps/api/routers/exports.py`)
+ *   - `GET  /v1/paywall/variant` -> `{variant: "a"|"b"|"c"}` (E8-T4, `apps/api/routers/usage.py`)
  *   - errors are always `{error:{code,message,retry_after_seconds,details}}`
  *
  * Auth is whichever identity the server accepts:
@@ -84,6 +86,54 @@ export interface UsageResponse {
   items_remaining: number;
   on_model_included: number;
   on_model_used: number;
+}
+
+/** The three marketplaces the frozen `ExportRequest` accepts (`apps/api/schemas.py`). */
+export type MarketplaceWire = "ebay" | "poshmark" | "vinted";
+
+/**
+ * `POST /v1/exports` request body. `item_ids` are SERVER item ids (`server_item_id` on a
+ * `DraftItem`), not the local draft key — the server resolves them against the caller's account
+ * and answers 404 for anything else.
+ */
+export interface CreateExportInput {
+  marketplace: MarketplaceWire;
+  item_ids: string[];
+}
+
+/** An export refusal is a seller fixable gap, never a `Job.reason_code` (`responses.py`). */
+export type ExportRefusalReason = "insufficient_data";
+
+export interface ExportedRow {
+  item_id: string;
+  /** Zero-based index among data rows (the header is not counted). */
+  row_index: number;
+}
+
+export interface RefusedRow {
+  item_id: string;
+  reason: ExportRefusalReason;
+  fields: string[];
+}
+
+/**
+ * `POST /v1/exports` default (JSON) representation, mirroring `ExportBatchResponse` in
+ * `apps/api/responses.py`. `requires_manual_columns` is always present (empty means "nothing to
+ * fill"); a non-empty `refused` on a 200 is a partial export, not a failure.
+ */
+export interface ExportBatchResponse {
+  csv: string;
+  requires_manual_columns: string[];
+  exported: ExportedRow[];
+  refused: RefusedRow[];
+  warnings: string[];
+}
+
+/** The sticky, server-assigned A/B variant (ADR-005 §2, `GET /v1/paywall/variant`). */
+export type PaywallVariantWire = "a" | "b" | "c";
+
+export interface PaywallVariantResponse {
+  variant: PaywallVariantWire;
 }
 
 /** The API's `Idempotency-Key` bounds (`apps/api/routers/items.py`). */
@@ -359,6 +409,16 @@ export interface ApiClient {
     fieldsTouched?: number,
   ): Promise<ItemAttributes>;
   getUsage(): Promise<UsageResponse>;
+  /**
+   * `POST /v1/exports`. A 200 is a file (possibly partial); an all-refused batch is a 422, so a
+   * resolved promise here always carries at least one exported row.
+   */
+  createExport(input: CreateExportInput): Promise<ExportBatchResponse>;
+  /**
+   * `GET /v1/paywall/variant`. The account, not the client, chooses the variant; a caller cannot
+   * influence it. Read it once per paywall show — the server assigns on first sight and is sticky.
+   */
+  getPaywallVariant(): Promise<PaywallVariantResponse>;
 }
 
 const NO_AUTH: ApiAuthCredentials = { accessToken: null, userId: null };
@@ -431,6 +491,14 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
 
     getUsage() {
       return call<UsageResponse>("GET", "/v1/usage");
+    },
+
+    createExport(input) {
+      return call<ExportBatchResponse>("POST", "/v1/exports", { body: input });
+    },
+
+    getPaywallVariant() {
+      return call<PaywallVariantResponse>("GET", "/v1/paywall/variant");
     },
   };
 }

@@ -3,13 +3,24 @@
  *
  * Marketplace picker (ebay / poshmark / vinted) with an honest copy-fallback note
  * for the two that have no verified bulk CSV in v1 (E7-T2). Shows a preview of the
- * CSV rows that will be written (mock rows) and a share/copy action.
+ * CSV rows that will be written and a share/copy action.
  *
- * Emits `export_clicked` (export_latency_ms) on tap and, once the file is "written",
- * `export_delivered` (bytes, delivery_latency_ms). The two are deliberately separate
- * — a click that fails to write is the most interesting row in the funnel. A real
- * `export_limit` wall (after 3 exports on the free tier, in mock) emits
- * `paywall_impression` with `trigger: export_limit`.
+ * Two modes, chosen by `hasApi` (`API_BASE` set):
+ *
+ * - **mock** (no backend): preview and "file" come from `buildCsvPreview` — the standalone
+ *   illustrative mapper in `../lib/csv`, deliberately labelled mock in the UI. Free tier is
+ *   capped at 3 exports client-side, then the `export_limit` wall.
+ * - **live** (`API_BASE` set): the file comes from `POST /v1/exports` (the real, byte-verified
+ *   marketplace mappers behind `packages/shared`). The preview shown BEFORE the tap is still the
+ *   mock one — that is the only offline estimator the app has — and is replaced by the server's
+ *   CSV the moment it arrives. The server enforces its own plan limits; the mock counter is not
+ *   consulted, and a 402 is surfaced as the export-limit wall.
+ *
+ * Events (docs/CONTRACTS.md §7 — "attempt is not success"):
+ *   - `export_clicked` (`export_latency_ms`) fires when the seller asks, before any request.
+ *   - `export_delivered` (`bytes`, `delivery_latency_ms`) fires ONLY when a file was produced.
+ *     A failed export emits no `export_delivered`; that gap is the export-failure rate.
+ * The free-tier wall emits `paywall_impression` with `trigger: export_limit`.
  */
 
 import React, { useMemo, useState } from "react";
@@ -24,6 +35,14 @@ import {
 import { useDrafts } from "../offline/DraftsProvider";
 import { PaywallCard } from "./Paywall";
 import { buildCsvPreview, csvBytes } from "../lib/csv";
+import { hasApi } from "../lib/env";
+import { api } from "../lib/api";
+import { eventItemId } from "../lib/liveFlow";
+import {
+  runLiveExport,
+  toMarketplaceWire,
+  type ExportEventSink,
+} from "../lib/exportFlow";
 import { MarketplaceId, track } from "../lib/analytics";
 
 const MARKETPLACES: ReadonlyArray<{
@@ -50,6 +69,16 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** The live export produced a file this render should show instead of the preview. */
+interface DeliveredView {
+  csv: string;
+  bytes: number;
+  rowCount: number;
+  requiresManualColumns: string[];
+  refusedCount: number;
+  warnings: string[];
+}
+
 export function ExportScreen(): JSX.Element {
   const drafts = useDrafts();
 
@@ -64,18 +93,75 @@ export function ExportScreen(): JSX.Element {
   const [copied, setCopied] = useState(false);
   const [showLimitWall, setShowLimitWall] = useState(false);
   const [exportCount, setExportCount] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [liveFailure, setLiveFailure] = useState<string | null>(null);
+  const [delivered, setDelivered] = useState<DeliveredView | null>(null);
 
   const selectedItem =
     reviewable.find((it) => it.item_id === selectedItemId) ?? reviewable[0] ?? null;
 
-  const csv = useMemo<string>(() => {
+  // Preview before the tap. In live mode this is the offline estimator; the real CSV replaces
+  // it once the server answers (below).
+  const previewCsv = useMemo<string>(() => {
     if (!selectedItem) return "";
     return buildCsvPreview([selectedItem], marketplace);
   }, [selectedItem, marketplace]);
 
+  const shownCsv = delivered?.csv ?? previewCsv;
+
   const note = MARKETPLACES.find((m) => m.id === marketplace)?.note;
 
-  const handleExport = async (): Promise<void> => {
+  /** Live path: POST /v1/exports, then delivered-only-on-success (see `runLiveExport`). */
+  const handleLiveExport = async (): Promise<void> => {
+    if (!selectedItem) return;
+    const serverItemId = selectedItem.server_item_id;
+    if (!serverItemId) {
+      setLiveFailure(
+        "This item has not reached the server yet. Wait for it to finish processing, then try again.",
+      );
+      return;
+    }
+
+    setCopied(false);
+    setLiveFailure(null);
+    setDelivered(null);
+    setBusy(true);
+
+    const sink: ExportEventSink = {
+      clicked: (fields) => track("export_clicked", fields),
+      delivered: (fields) => track("export_delivered", fields),
+    };
+
+    try {
+      const result = await runLiveExport({
+        client: api,
+        itemId: serverItemId,
+        marketplace: toMarketplaceWire(marketplace),
+        sink,
+      });
+      if (!result.ok) {
+        // No file: `export_clicked` stands alone. Do NOT emit `export_delivered`.
+        if (result.quotaExceeded) setShowLimitWall(true);
+        setLiveFailure(result.message);
+        return;
+      }
+      const file = result.delivered;
+      setDelivered({
+        csv: file.csv,
+        bytes: file.bytes,
+        rowCount: file.row_count,
+        requiresManualColumns: file.requires_manual_columns,
+        refusedCount: file.refused.length,
+        warnings: file.warnings,
+      });
+      setCopied(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Mock path: unchanged behaviour (no backend). */
+  const handleMockExport = async (): Promise<void> => {
     if (!selectedItem) return;
     if (!drafts.isPro && exportCount >= MOCK_EXPORT_LIMIT) {
       setShowLimitWall(true);
@@ -87,7 +173,7 @@ export function ExportScreen(): JSX.Element {
     const exportLatency = Date.now() - start;
 
     track("export_clicked", {
-      item_id: selectedItem.item_id,
+      item_id: eventItemId(selectedItem),
       marketplace,
       row_count: 1,
       export_latency_ms: exportLatency,
@@ -96,7 +182,7 @@ export function ExportScreen(): JSX.Element {
     await delay(300); // simulate writing/downloading the file
     const bytes = csvBytes(preview);
     track("export_delivered", {
-      item_id: selectedItem.item_id,
+      item_id: eventItemId(selectedItem),
       marketplace,
       row_count: 1,
       bytes,
@@ -106,6 +192,13 @@ export function ExportScreen(): JSX.Element {
     setCopied(true);
     setExportCount((c) => c + 1);
   };
+
+  const handleExport = async (): Promise<void> => {
+    if (hasApi) await handleLiveExport();
+    else await handleMockExport();
+  };
+
+  const canExport = !busy && selectedItem !== null;
 
   return (
     <View style={styles.body}>
@@ -136,7 +229,11 @@ export function ExportScreen(): JSX.Element {
                   marketplace === m.id && styles.optSelected,
                   pressed && styles.pressed,
                 ]}
-                onPress={() => setMarketplace(m.id)}
+                onPress={() => {
+                  setMarketplace(m.id);
+                  setDelivered(null);
+                  setCopied(false);
+                }}
               >
                 <Text
                   style={
@@ -161,7 +258,11 @@ export function ExportScreen(): JSX.Element {
                   selectedItem?.item_id === it.item_id && styles.optSelected,
                   pressed && styles.pressed,
                 ]}
-                onPress={() => setSelectedItemId(it.item_id)}
+                onPress={() => {
+                  setSelectedItemId(it.item_id);
+                  setDelivered(null);
+                  setCopied(false);
+                }}
               >
                 <Text
                   style={
@@ -176,23 +277,56 @@ export function ExportScreen(): JSX.Element {
             ))}
           </View>
 
-          {/* CSV preview */}
-          <Text style={styles.sectionTitle}>CSV preview</Text>
+          {/* CSV preview (live: the server's file once delivered) */}
+          <Text style={styles.sectionTitle}>
+            {delivered ? "Exported CSV" : "CSV preview"}
+          </Text>
           <ScrollView style={styles.csvBox} horizontal>
-            <Text style={styles.csv}>{csv || "(no item selected)"}</Text>
+            <Text style={styles.csv}>{shownCsv || "(no item selected)"}</Text>
           </ScrollView>
 
           <Pressable
-            style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
+            style={({ pressed }) => [
+              styles.exportBtn,
+              (!canExport || busy) && styles.exportBtnDisabled,
+              pressed && styles.pressed,
+            ]}
+            disabled={!canExport || busy}
             onPress={() => void handleExport()}
           >
             <Text style={styles.exportBtnText}>
-              {copied ? "Copied! Export again" : "Copy / share CSV"}
+              {busy
+                ? "Exporting…"
+                : copied
+                  ? "Copied! Export again"
+                  : "Copy / share CSV"}
             </Text>
           </Pressable>
-          {copied ? (
+
+          {liveFailure ? <Text style={styles.failure}>{liveFailure}</Text> : null}
+
+          {delivered ? (
             <Text style={styles.copied}>
-              Mock write complete ({csvBytes(csv)} bytes). Real clipboard/share is
+              {`Export complete (${delivered.bytes} bytes, ${delivered.rowCount} ${
+                delivered.rowCount === 1 ? "row" : "rows"
+              }).`}
+              {delivered.refusedCount > 0
+                ? ` ${delivered.refusedCount} item${
+                    delivered.refusedCount === 1 ? "" : "s"
+                  } could not be exported.`
+                : ""}
+              {delivered.requiresManualColumns.length > 0
+                ? ` Fill these columns before uploading: ${delivered.requiresManualColumns.join(", ")}.`
+                : ""}
+              {delivered.warnings.length > 0
+                ? ` ${delivered.warnings.join(" ")}`
+                : ""}
+            </Text>
+          ) : null}
+
+          {!delivered && copied ? (
+            <Text style={styles.copied}>
+              Mock write complete ({csvBytes(shownCsv)} bytes). Real clipboard/share is
               deferred (no expo-sharing; see HANDOFF-mobile.md).
             </Text>
           ) : null}
@@ -277,10 +411,18 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     alignItems: "center",
   },
+  exportBtnDisabled: {
+    opacity: 0.4,
+  },
   exportBtnText: {
     color: "#FFFFFF",
     fontSize: 15,
     fontWeight: "700",
+  },
+  failure: {
+    marginTop: 8,
+    fontSize: 12,
+    color: "#B00020",
   },
   copied: {
     marginTop: 8,
