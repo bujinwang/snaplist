@@ -175,3 +175,38 @@ def test_a_non_uuid_merge_target_is_401(client: TestClient) -> None:
 def test_merge_repository_rejects_self_merge_directly(repository) -> None:
     with pytest.raises(RepositoryError):
         repository.merge_anonymous_account(anonymous_user_id=ANON, target_user_id=ANON)
+
+
+def test_a_concurrent_merge_to_a_different_target_is_refused_by_the_claim(
+    repository, client: TestClient
+) -> None:
+    """The race fix, proven at the layer where it lives.
+
+    Two merges of the same anonymous account with *different* targets: the second must return
+    the first's recorded target and move nothing, because `merge_anonymous_account` claims the
+    merge with `... where merged_into is null`. Before the fix, the second call re-ran the
+    UPDATE loop and re-stamped `merged_into`, so the record could name a target the rows never
+    reached. Here the item is created first (so there is something that *could* be moved twice),
+    then both merges run in sequence — the deterministic form of the interleaving.
+    """
+    ids = create_item(client, _anon_headers(), filename="tee.jpg")
+    other = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+
+    first_target, moved = repository.merge_anonymous_account(
+        anonymous_user_id=ANON, target_user_id=ACCOUNT
+    )
+    assert first_target == ACCOUNT
+    assert moved == 1
+
+    second_target, moved_again = repository.merge_anonymous_account(
+        anonymous_user_id=ANON, target_user_id=other
+    )
+    # The second merge reports the FIRST target and moves nothing — the rows are not stolen
+    # back out of ACCOUNT and re-pointed to `other`.
+    assert second_target == ACCOUNT
+    assert moved_again == 0
+    assert repository.get_merge_target(ANON) == ACCOUNT
+    # The item is still with the first target.
+    assert client.get(
+        f"/v1/items/{ids['item_id']}", headers={"x-snaplist-user-id": str(ACCOUNT)}
+    ).status_code == 200
