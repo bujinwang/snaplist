@@ -13,6 +13,7 @@ import {
   ErrorResponse,
   ItemAttributes,
   Job,
+  PaywallVariantResponse,
   REASON_CODES,
   JOB_STATES,
   GARMENT_CATEGORIES,
@@ -125,4 +126,16 @@ test("error envelope is {error:{code,message}}", () => {
     error: { code: "quota_exceeded", message: "plan limit reached" },
   });
   assert.equal(err.error.code, "quota_exceeded");
+});
+
+test("PaywallVariantResponse accepts a,b,c and nothing else", () => {
+  for (const variant of ["a", "b", "c"] as const) {
+    assert.equal(PaywallVariantResponse.parse({ variant }).variant, variant);
+  }
+  assert.equal(PaywallVariantResponse.safeParse({ variant: "d" }).success, false);
+  // The shape is exactly {variant}: an extra key is rejected, so a client cannot rely on more.
+  assert.equal(
+    PaywallVariantResponse.safeParse({ variant: "a", extra: 1 }).success,
+    false,
+  );
 });
