@@ -60,6 +60,26 @@
  * `getInfoAsync`, `readAsStringAsync`, `writeAsStringAsync`, `moveAsync`) — that
  * is what expo-file-system 17 / SDK 51 exposes. The `File` / `Directory` classes
  * are SDK 52+ and must not be used here.
+ *
+ * KEYING AND IDENTITY (E6-T1) — a deliberate decision, not an oversight. The queue
+ * lives under one key, `snaplist.drafts.v1`, NOT under a per-subject key.
+ *
+ *   - Before E6-T1 the anonymous subject changed on every launch on native, so a
+ *     per-subject key would have orphaned the queue on each relaunch — the exact
+ *     "never lose a captured photo" failure E6-T5 exists to prevent. With the
+ *     identity now durable (`src/auth/sessionStorage.ts`), the subject is stable
+ *     for the life of an install, so the single key no longer splits a seller's
+ *     own drafts.
+ *   - The only remaining path that changes the subject on one device is an
+ *     explicit sign-out. Drafts are device-local photos the seller has not yet
+ *     exported; keeping them is the E6-T5 DoD, and discarding them would be a
+ *     worse surprise than a signed-out seller still seeing the photos on their
+ *     own phone.
+ *   - Re-keying would require migrating this document and would break the
+ *     `snaplist.drafts.v1` contract pinned in `test/storage-contract.test.mjs`,
+ *     for a case (two subjects sharing one phone's local queue) that is not in
+ *     v1's threat model. If sign-out ever needs to hide prior drafts, that is a
+ *     deliberate follow-up with a migration, not a silent key change.
  */
 
 import * as FileSystem from "expo-file-system";
