@@ -14,10 +14,12 @@ Policy (in order; the first rule that fires wins):
 2. **Hosted GPU available** — `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` both set.
    SAM 2.1 hosted is the contract primary (BRIEF.md); it runs on Modal's GPUs,
    so it is chosen regardless of the local device.
-3. **Local acceleration** — torch sees `cuda` or `mps` **and** the local accelerated
-   backend is actually runnable in this build (rule 3 used to check only the
-   accelerator; see the regression note below). Local BiRefNet is the strongest
-   local fallback in the `segment.py` model order.
+3. **Local accelerator as the policy gate** — torch sees `cuda` or `mps` **and** the
+   local backend is actually runnable in this build (rule 3 used to check only the
+   accelerator; see the regression note below). Local BiRefNet is the strongest local
+   backend in the `segment.py` model order. The accelerator is a selection gate, not an
+   execution claim: both local backends run through onnxruntime's CPU execution provider,
+   so `RuntimeInfo.device` is `"cpu"` even when this rule fires (see the consequence note).
 4. **CPU only** — the cheap backend (`u2net`), with a note saying quality will be
    lower. Never silent: the note travels in `RuntimeInfo.notes` and therefore into
    `StageMeta` and the eval reports.
@@ -32,10 +34,13 @@ backend it cannot run is not a policy, it is a crash with a plausible reason att
 3 now asks `segment.py` — via `birefnet_available()`, which owns the answer — whether the
 backend can run, and falls back to the cheap backend with the accelerator named in `notes`.
 
-Consequence worth stating: when the fallback fires, `RuntimeInfo.device` is **`"cpu"`**, not
-`"mps"`. `u2net` runs under onnxruntime's CPU execution provider, and a cost report that says
-"mps" about a CPU-bound session is the same class of lie as the message this fix removes. The
-detected accelerator is not lost — it is in `notes`.
+Consequence worth stating: `RuntimeInfo.device` describes what will actually execute the
+model, not what hardware exists. When the fallback fires it is **`"cpu"`**, not `"mps"`,
+because `u2net` runs under onnxruntime's CPU execution provider. The same is true when
+BiRefNet *is* selected: it also runs on the CPU execution provider, so this rule reports
+`device="cpu"` and puts the detected accelerator in `notes` as unused. A cost report that
+says "mps" about a CPU-bound session is the same class of lie as the message this fix
+removes; the accelerator is a policy gate, not an execution claim.
 
 If torch itself is absent the device is reported as `cpu` (detection is impossible
 without torch) and a note says exactly that — it does not pretend to know.
@@ -191,14 +196,19 @@ def probe() -> RuntimeInfo:
     if device in ("cuda", "mps"):
         runnable, why_not = _birefnet_available()
         if runnable:
+            notes.append(
+                f"{device} is the policy gate for rule 3, but BiRefNet runs through "
+                "onnxruntime's CPU execution provider in this build; the accelerator is "
+                "unused by this path and device is reported as 'cpu'"
+            )
             return RuntimeInfo(
-                device=device,
+                device="cpu",
                 backend=SegmentBackend.BIREFNET,
                 torch_available=torch_available,
                 hosted_available=False,
                 reason=(
                     f"{device} available and BiRefNet is runnable: local BiRefNet is "
-                    "the strongest local fallback in the segment.py model order"
+                    "the strongest local backend in the segment.py model order"
                 ),
                 notes=tuple(notes),
             )

@@ -1641,3 +1641,53 @@ touch `segment.py`; the model is unchanged. I did touch:
 The deliverable was not reachable without them: both generators contained hardcoded claims that
 are now false. If the integrator treats that as a scope violation, the alternative is a report
 that contradicts the ledger it cites.
+
+---
+
+# E1-T2 addendum — BiRefNet is now a real backend (2026-12-01)
+
+The §10.1 warning — *"if BiRefNet is implemented, three things must change together"* — was
+taken literally. All three are done in this batch: `segment.py` has the implementation and
+weights, `birefnet_available()` now answers from the artifact instead of a written-down
+`False`, and the two tests that pinned the old truth
+(`test_birefnet_refusal_does_not_blame_a_missing_torch`,
+`test_probe_asks_segment_py_instead_of_keeping_its_own_answer`) were rewritten to state the
+new truth rather than deleted.
+
+**The artifact, as measured (not assumed).** `~/.cache/snaplist/models/birefnet/`:
+`model.onnx` 972,666,916 bytes, sha256
+`58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c`; `config.json`
+(`model_type: birefnet`) and `preprocessor_config.json`. The ONNX session reports
+`input_image [1,3,1024,1024] float32` and `output_image [1,1,1024,1024] float32`. The
+preprocessor config says 1024×1024, bilinear (`resample: 2`), rescale 1/255, ImageNet
+mean/std — these values are **read at runtime**, not copied from U²-Net's 320px constants.
+The output is **logits**, not probabilities: on `top-01.jpg` the raw range was
+−82.07…20.21. Postprocessing applies a sigmoid and then bilinear-resizes the probability
+field to the source size. There is deliberately no min-max normalisation and no peak
+restore on this path — those belong to U²-Net's score head; a saturated BiRefNet core is
+already exactly 1.0, so the `== 255` interior `matte()` needs exists without inventing it.
+
+**`birefnet_available()` is now a real check.** It requires a CPU execution provider, the
+file at the expected path, the pinned size, a readable/valid `preprocessor_config.json`
+whose input size matches the pinned ONNX shape, and the pinned sha256. The digest is cached
+on `(path, size, mtime)`, so probe + load hash the 973 MB once per process. CI has no
+weights; the availability unit tests use a stub artifact and the one real-artifact test
+skips with the concrete reason.
+
+**Probe behaviour.** On this machine (torch absent) it still reports `cpu u2net`, unchanged.
+Rule 3 keeps the accelerator as its policy gate, but when it fires it now returns
+`device="cpu"` and a note that the ONNX path uses onnxruntime's CPU execution provider —
+the accelerator is unused, and a cost report claiming `mps` for a CPU-bound session would
+be the same lie §10.1 removed. The "no silent swap" tests were strengthened, not weakened:
+the real-delegation test now forces an empty weights directory so it is deterministic in
+CI and on a provisioned workstation, and a new positive test proves `segment.py` saying
+"runnable" makes probe select BiRefNet.
+
+**Real acceptance run** (`python -m packages.vision.segment --in
+evals/golden-provisional/photos/top-01.jpg --backend birefnet`):
+`mask_coverage 0.3524`, `mask_px 384,716`, `inference_seconds 5.63`, `seconds 7.43`,
+`model_sha256 58f621f0…ebd3c`, `providers ["CPUExecutionProvider"]`, `network_calls 0`,
+`output_semantics "logits"`. The mask visually covers the jersey and nothing else.
+`packages/vision/tests` is green on this machine, including the real-weight test; on CI
+that test skips and the weight-independent tests (availability truth, config-driven
+preprocessing, logits→sigmoid postprocessing, the stubbed `segment()` branch) still run.
