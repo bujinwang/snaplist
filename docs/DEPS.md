@@ -38,6 +38,7 @@ on a checkout with neither the group nor the weights.
 | python-dotenv | 1.2.4 | BSD-3-Clause | transitive via pydantic-settings (`env_file=".env"`); listed because a secret-handling dep deserves a row |
 | pytest | 8.4.2 | MIT | test runner for `make test`; fixture-based, no plugin sprawl |
 | httpx | 0.27.2 | BSD-3-Clause | required by `fastapi.testclient`; also the client the eval harness will use for real provider calls |
+| cryptography | 50.0.2 | Apache-2.0 OR BSD-3-Clause (dual) | **E5-T5** asymmetric JWT verification: `ES256` (P-256) and `RS256`, which Supabase's current JWKS flow issues. The standard library has HMAC but no ECDSA/RSA *verify* primitive, and hand-rolling P-256 would be a security defect, not a saving. Imported lazily inside `auth._public_key_from_jwk` / `_verify_asymmetric`, so `import apps.api.auth` and the HS256/local-dev paths do not need it at runtime. Was already in `uv.lock` as a transitive of the optional `gen` group (google-auth); promoting it to a base dependency changes nothing about the resolved version. Transitives: `cffi` (MIT), `pycparser` (BSD-3-Clause) |
 | ruff | 0.6.9 | MIT | `make lint` for python. One binary for lint+format, no black/isort/flake8 stack |
 | pillow | 11.3.0 | MIT-CMU | image decode/encode for `matte()` (E1-T3): photo bytes and mask PNG in, alpha PNG out. Also the format boundary every later vision stage shares |
 | numpy | 2.4.6 | BSD-3-Clause | mask/alpha array math in `matte()` (E1-T3): interior-opaque clamp, Chebyshev band guard. The pixel format `rectify`/`prettify` (E2) will consume |

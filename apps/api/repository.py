@@ -422,6 +422,10 @@ class Repository(Protocol):
 
     def get_analytics_event(self, event_id: UUID) -> EventRecord | None: ...
 
+    def merge_anonymous_account(self, *, anonymous_user_id: UUID, target_user_id: UUID) -> int: ...
+
+    def get_merge_target(self, user_id: UUID) -> UUID | None: ...
+
     @contextmanager
     def transaction(self) -> Iterator[None]: ...
 
@@ -1514,6 +1518,72 @@ class SqliteRepository:
             (str(user_id), endpoint, key, str(item_id), str(job_id), to_wire(utcnow())),
         )
 
+    # -- ADR-003 account merge -----------------------------------------------------------
+    def get_merge_target(self, user_id: UUID) -> UUID | None:
+        """The account `user_id` was merged into, or None.
+
+        A merged row keeps its own rows *and* a `merged_into` pointer; this is how a request
+        arriving with a stale anonymous token can be resolved to the live account. It is also
+        the idempotency signal: a second merge of the same source returns the same target.
+        """
+        rows = self._query(
+            "select merged_into from profiles where user_id = ?", (str(user_id),)
+        )
+        if not rows or rows[0]["merged_into"] is None:
+            return None
+        return UUID(rows[0]["merged_into"])
+
+    def merge_anonymous_account(self, *, anonymous_user_id: UUID, target_user_id: UUID) -> int:
+        """Re-point every row owned by `anonymous_user_id` to `target_user_id`.
+
+        ADR-003 §4: a genuine merge (anonymous seller signs into an *existing* account) is
+        explicit and logged. This method does the two database halves atomically, in the
+        caller's transaction:
+
+        * `items.user_id`, `assets.user_id`, `jobs.user_id`, `usage_events.user_id`,
+          `idempotency_keys.user_id` all move to the target — the anonymous row's free-tier
+          consumption moves with them, which is the point (it is not credited back);
+        * `profiles.merged_into` on the anonymous row is set to the target, so the merge is
+          recorded and a second call is a no-op rather than a second re-point.
+
+        `events.subject` is deliberately **not** rewritten: analytics rows are append-only
+        history (ADR-008) and the `anon_<uuid>` prefix is a fact about when the row was
+        emitted. Reports join on the uuid suffix, which is unchanged.
+
+        Returns the number of *item* rows re-pointed, which is what the caller logs and what a
+        test asserts. Raises `RepositoryError` if the target is the source. The target's
+        existence is not checked against a row: profiles are created lazily, so the target is
+        ensured (upserted) here, and its identity was proven by a verified token upstream.
+        """
+        if anonymous_user_id == target_user_id:
+            raise RepositoryError("cannot merge an account into itself")
+        now = to_wire(utcnow())
+        # The target's identity is proven by the caller's verified token, not by a row: profiles
+        # are created lazily (on first plan/paywall read), so an existing account may have no
+        # profile row yet. Ensure one exists before pointing `merged_into` at it — the FK
+        # requires it, and an upsert here is exactly what the signup trigger would have done.
+        self._execute(
+            "insert into profiles (user_id, plan, created_at) values (?, 'free', ?) "
+            "on conflict (user_id) do nothing",
+            (str(target_user_id), now),
+        )
+        item_rows = self._query(
+            "select id from items where user_id = ?", (str(anonymous_user_id),)
+        )
+        moved = len(item_rows)
+        for table in ("items", "assets", "jobs", "usage_events", "idempotency_keys"):
+            self._execute(
+                f"update {table} set user_id = ? where user_id = ?",  # noqa: S608 - fixed names
+                (str(target_user_id), str(anonymous_user_id)),
+            )
+        self._execute(
+            "insert into profiles (user_id, plan, merged_into, created_at) "
+            "values (?, 'free', ?, ?) "
+            "on conflict (user_id) do update set merged_into = excluded.merged_into",
+            (str(anonymous_user_id), str(target_user_id), now),
+        )
+        return moved
+
 
 class PostgresRepository:
     """One process's connection to Supabase/Postgres. Implements the same `Repository` protocol
@@ -2174,6 +2244,47 @@ class PostgresRepository:
             "created_at = excluded.created_at",
             (str(user_id), endpoint, key, str(item_id), str(job_id)),
         )
+
+    # -- ADR-003 account merge -----------------------------------------------------------
+    def get_merge_target(self, user_id: UUID) -> UUID | None:
+        rows = self._query(
+            "select merged_into from profiles where user_id = %s", (str(user_id),)
+        )
+        if not rows or rows[0]["merged_into"] is None:
+            return None
+        return UUID(str(rows[0]["merged_into"]))
+
+    def merge_anonymous_account(self, *, anonymous_user_id: UUID, target_user_id: UUID) -> int:
+        """Postgres half of ADR-003's merge. Same contract as the SQLite implementation.
+
+        `usage_events.item_id` / `job_id` are `on delete set null`, not ownership, so only the
+        `user_id` column moves there; the ledger's units follow the account that paid for them.
+        """
+        if anonymous_user_id == target_user_id:
+            raise RepositoryError("cannot merge an account into itself")
+        # Ensure the target has a profile row before `merged_into` references it (FK + lazy
+        # profile creation). The target's identity was proven by its verified token upstream.
+        self._execute(
+            "insert into profiles (user_id, plan, created_at) values (%s, 'free', now()) "
+            "on conflict (user_id) do nothing",
+            (str(target_user_id),),
+        )
+        rows = self._query(
+            "select count(*) as n from items where user_id = %s", (str(anonymous_user_id),)
+        )
+        moved = int(rows[0]["n"]) if rows else 0
+        for table in ("items", "assets", "jobs", "usage_events", "idempotency_keys"):
+            self._execute(
+                f"update {table} set user_id = %s where user_id = %s",  # noqa: S608 - fixed names
+                (str(target_user_id), str(anonymous_user_id)),
+            )
+        self._execute(
+            "insert into profiles (user_id, plan, merged_into, created_at) "
+            "values (%s, 'free', %s, now()) "
+            "on conflict (user_id) do update set merged_into = excluded.merged_into",
+            (str(anonymous_user_id), str(target_user_id)),
+        )
+        return moved
 
 
 def build_repository(database: str | Path | None = None) -> SqliteRepository | PostgresRepository:

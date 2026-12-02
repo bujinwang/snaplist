@@ -1183,6 +1183,7 @@ name = "snaplist"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "numpy" },
     { name = "onnxruntime" },
@@ -1215,6 +1216,7 @@ sdxl = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=42,<51" },
     { name = "fastapi", specifier = ">=0.115,<0.116" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "onnxruntime", specifier = ">=1.20,<2" },
