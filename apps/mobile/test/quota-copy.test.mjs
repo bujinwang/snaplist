@@ -52,6 +52,7 @@ const quotaLib = nodeRequire(join(scratch, "lib", "quota.js"));
 const {
   paywallCopy,
   paywallUpgradeMode,
+  planName,
   quotaFromErrorDetails,
   quotaFromUsage,
   quotaSummaryLine,
@@ -161,4 +162,13 @@ test("mock mode keeps the demo upgrade funnel", () => {
   const mode = paywallUpgradeMode(false);
   assert.equal(mode.upgradeEnabled, true);
   assert.match(mode.upgradeLabel, /upgrade/i);
+});
+
+
+test("the plan name is the account's own, never a boolean", () => {
+  // The shell used to render `isPro ? "Pro" : "Free"`, so a Starter subscriber read "Free".
+  assert.equal(planName("free"), "Free");
+  assert.equal(planName("starter"), "Starter");
+  assert.equal(planName("pro"), "Pro");
+  assert.equal(planName(null), null);
 });

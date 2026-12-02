@@ -500,3 +500,10 @@ Tests: four new cases in `test/storage-contract.test.mjs` (malformed rows never 
 screen; an unkeyed row is dropped and the rest kept; a damaged-but-identifiable row is repaired;
 `localStorage` rows are validated too). Full suite **199 pass**, `tsc` clean. The repair test is
 proven red by removing the repair (1 failure), then restored.
+
+### Header shows the account's plan (2026-12-02)
+
+The shell rendered `isPro ? "Pro" : "Free"`, so a **Starter** subscriber read "Free" in the
+header — the boolean could not express three plans. The header now renders the plan from
+`GET /v1/usage` (`quota.plan`, exposed by `planName()`), falling back to the boolean only until
+the server answers. Mock mode has no server, so it keeps the boolean.

@@ -91,11 +91,21 @@ export function quotaFromErrorDetails(
   return { plan, limit, used, remaining: remainingFor(limit, used, null) };
 }
 
-function planLabel(plan: PlanName | null): string | null {
-  if (plan === "free") return "Free plan";
-  if (plan === "starter") return "Starter plan";
-  if (plan === "pro") return "Pro plan";
+/**
+ * The bare plan name, for the app header. A Starter subscriber was being shown "Free"
+ * because the shell only knew a boolean `isPro`; the account's own plan is in `GET /v1/usage`
+ * (and the create 402's details) and is the truthful thing to display.
+ */
+export function planName(plan: PlanName | null): string | null {
+  if (plan === "free") return "Free";
+  if (plan === "starter") return "Starter";
+  if (plan === "pro") return "Pro";
   return null;
+}
+
+function planLabel(plan: PlanName | null): string | null {
+  const name = planName(plan);
+  return name === null ? null : `${name} plan`;
 }
 
 /**

@@ -22,6 +22,7 @@ import { ExportScreen } from "./src/screens/Export";
 import { OnModelScreen } from "./src/screens/OnModel";
 import { ReviewScreen } from "./src/screens/Review";
 import { hasApi } from "./src/lib/env";
+import { planName } from "./src/lib/quota";
 
 const ROUTES: ReadonlyArray<{ route: Route; label: string }> = [
   { route: "capture", label: "Capture" },
@@ -42,7 +43,9 @@ function Header(): JSX.Element {
         <Text style={styles.wordmark}>SnapList</Text>
         <Text style={styles.mode}>
           {hasApi ? "live" : "mock"} · {auth.isAnon ? "anon" : "signed in"} ·{" "}
-          {drafts.isPro ? "Pro" : "Free"}
+          {/* The account's own plan, not a boolean: a Starter subscriber must not read "Free"
+              (PRD US-6 displays the plan). Falls back to isPro only until /v1/usage answers. */}
+          {planName(drafts.quota?.plan ?? null) ?? (drafts.isPro ? "Pro" : "Free")}
         </Text>
       </View>
 
