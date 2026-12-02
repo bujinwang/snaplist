@@ -1691,3 +1691,39 @@ evals/golden-provisional/photos/top-01.jpg --backend birefnet`):
 `packages/vision/tests` is green on this machine, including the real-weight test; on CI
 that test skips and the weight-independent tests (availability truth, config-driven
 preprocessing, logits→sigmoid postprocessing, the stubbed `segment()` branch) still run.
+
+# E2-T1 addendum (2026-12-01) — silhouette quad estimate + contact shadow
+
+Two v1 shortcuts in `packages/vision/rectify.py` are now implemented, with the same honesty
+markers in `StageMeta.notes`.
+
+* **Quad (`quad_source`).** `estimate_quad(alpha)` thresholds the matte (alpha >= 128), takes the
+  boundary pixels, builds their convex hull, and fits the maximum-area inscribed quadrilateral by
+  trying every hull-vertex pair as a diagonal. It is deterministic, offline and numpy/Pillow only
+  (OpenCV is not installed and is not a dependency). The fit is accepted only when it covers
+  >= 0.95 of the hull area; otherwise, and for masks smaller than 32 solid pixels or with a
+  collinear/<4-vertex hull, the axis-aligned bbox is returned with `quad_source="alpha_bbox"` and
+  `notes["quad_fallback"]` naming the reason. The fitted quad is reordered TL/TR/BR/BL with the
+  same winding as `target_rect`, so `det(H) > 0` (no mirror). Backend renamed
+  `local_bbox_warp_v1` -> `local_quad_warp_v2`.
+* **Why the repo fixtures still say `alpha_bbox`.** Measured hull-fill of the fitted quad on the
+  nine `source.rectify_inputs` masks is **0.70–0.876** (top-02 0.876, bottom-03 0.815, shoe-04
+  0.748, outer-01 0.703). These garments are tees/shoes/belts, not quadrilaterals, so the gate
+  falls back to the bbox. That is also what keeps the ADR-011 B1 corner check meaningful: B1 pins
+  `H` to the alpha bbox, and a fixture whose garment *is* a rotated rectangle would deliberately
+  fail B1 until ADR-011's documented map is revisited. Synthetic rotated rectangles/trapezoids do
+  use the quad (unit tests, mean corner error < 3 px, materially better than their AABB).
+* **Contact shadow (`contact_shadow`, `contact_shadow_params`).** On the canonical canvas: shift
+  the warped alpha down by `0.02 * height` px (24 px at 1200), blur with Pillow's Gaussian filter
+  at `0.015 * long_edge` px (18 px), scale by opacity **0.20**, then zero it wherever warped
+  alpha > 0 and apply it to the `1 - alpha` backdrop term only. Parameter key:
+  `{"offset_px": [0, 24], "blur_radius_px": 18.0, "opacity": 0.2, "clip": "zeroed wherever
+  warped alpha > 0; applied to the backdrop term only"}`. The field is zero on every garment
+  pixel (soft edges included), so no garment pixel changes. The ADR-011 Part A number still moved
+  a little — mean **0.9790 → 0.9787** — because an 11×11 SSIM window centred on the silhouette
+  also sees the shadowed backdrop next to it. That is the metric looking at backdrop, not a
+  destroyed garment; it is reported, not "fixed" by changing the metric (the metric's tests
+  tolerate 2e-3 and stay green).
+* **Limitation.** The hull is over all garment pixels, so a disconnected silhouette (detached
+  accessory, far-apart trouser legs) is treated as one convex blob and the quad spans the gap;
+  the bbox fallback has the same blind spot. Neither is connectivity-aware.

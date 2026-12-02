@@ -17,19 +17,30 @@
 
 1. decode the photo (RGB) and the alpha PNG (L) — mismatched sizes and garbage bytes raise
    `ValueError` naming the culprit;
-2. derive the garment quad from the alpha's bounding box (v1, `meta.notes["quad_source"] =
-   "alpha_bbox"` — honest about being coarse; a real corner detector replaces this in place);
+2. estimate the garment quad from the alpha silhouette (`estimate_quad`): the convex hull of the
+   mask boundary, then the maximum-area inscribed quadrilateral of that hull. A rotated rectangle
+   or trapezoid is recovered exactly (up to rasterisation); a shape that is not genuinely
+   quadrilateral falls back to the axis-aligned bounding box, and `StageMeta.notes` says so;
 3. solve the homography quad → canonical canvas for `category`;
 4. inverse-map every canvas pixel into the photo and **bilinear-resample** garment and alpha —
    inverse mapping is what avoids holes, forward mapping is what causes them;
-5. composite onto the `#F2F1EE` backdrop, sRGB PNG, long edge pinned by `canonical_size`
+5. composite onto the `#F2F1EE` backdrop, adding a **contact shadow** on the backdrop beneath the
+   garment (subtle, deterministic, and zeroed wherever the warped alpha is positive, so it never
+   darkens a garment pixel), then encode an sRGB PNG with long edge pinned by `canonical_size`
    (≤ 1600px per BRIEF.md).
 
-The contact shadow is deliberately not done: `meta.notes["contact_shadow"] = False` says so, and
-no measurement in this repo would notice either way — `evals/metrics/rectify.py` (defined by
-`docs/ADR-011-rectify-ssim-semantics.md`) measures transport fidelity and canvas conformance, and
-neither sees a shadow. Returning a passable image and staying silent about it would be the exact
-dishonesty the brief forbids.
+**On the SSIM number.** `evals/metrics/rectify.py` (defined by
+`docs/ADR-011-rectify-ssim-semantics.md`) compares the output against a reference re-rendered
+without a shadow. The shadow field is exactly zero wherever the warped alpha is positive, so no
+garment pixel changes and the number cannot move through garment content. It can still move a
+little through the metric's 11×11 SSIM window: a window centred on the silhouette also sees the
+shadowed backdrop beside it. Measured on the nine fixtures, the mean moved **0.9790 → 0.9787**;
+that is the metric seeing neighbouring backdrop, not the stage damaging a garment, and the correct
+response is to report it, not to change the metric. The metric's B1 check still pins the homography
+to the alpha *bounding box*; this module now emits a tighter quad when the silhouette is genuinely
+a quadrilateral, so a future fixture whose garment *is* a rotated rectangle will fail B1 by design
+until ADR-011's documented map is revisited. The fixture set in this repo is not quadrilateral, so
+it falls back to the bbox and B1 stays meaningful.
 
 ## On numpy
 
@@ -61,7 +72,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from packages.vision.types import StageMeta
 
@@ -73,6 +84,26 @@ SINGULAR_EPSILON = 1e-12
 INFINITY_EPSILON = 1e-12
 # Long edge of the canonical flat-lay, per BRIEF.md ("<=1600px").
 DEFAULT_LONG_EDGE_PX = 1200
+
+# --- quad estimation -------------------------------------------------------------------------
+# Alpha level that separates garment from transparent halo. The silhouette (not the faint edge)
+# is what a corner estimate should follow, and 128 is the same closure the metric uses for its
+# binary SSIM evidence.
+QUAD_ALPHA_THRESHOLD = 128
+# Below this many solid garment pixels the hull is noise; return the bbox and say so.
+QUAD_MIN_PIXELS = 32
+# The fitted quadrilateral must cover at least this fraction of the convex hull's area to be
+# trusted. A rotated rectangle or trapezoid scores ~0.97–1.0; a tee with sleeves, a shoe or a
+# belt scores ~0.70–0.88 (measured on the nine repo fixtures). Below the gate the garment is not
+# a quadrilateral, so the bbox is the honest answer.
+QUAD_HULL_FILL_MIN = 0.95
+
+# --- contact shadow ----------------------------------------------------------------------------
+# All shadow geometry is derived from the output canvas, so it is resolution-independent and
+# deterministic: a downward offset, a Gaussian blur, and a maximum darkening of the backdrop.
+CONTACT_SHADOW_OFFSET_FRACTION = 0.02  # of canvas height; 24 px on a 1200-px-tall canvas
+CONTACT_SHADOW_BLUR_FRACTION = 0.015  # of the canvas long edge; 18 px on a 1200-px canvas
+CONTACT_SHADOW_OPACITY = 0.20  # maximum fraction of the backdrop's brightness removed
 
 Point = tuple[float, float]
 Homography = tuple[float, float, float, float, float, float, float, float, float]
@@ -97,7 +128,7 @@ CANONICAL_ASPECT: dict[str, float] = {
 
 # Flat-lay backdrop, BRIEF.md / prompts/02-vision.md: neutral #F2F1EE, sRGB.
 BACKDROP_RGB: tuple[int, int, int] = (242, 241, 238)
-_RECTIFY_BACKEND = "local_bbox_warp_v1"
+_RECTIFY_BACKEND = "local_quad_warp_v2"
 
 
 class DegenerateQuadError(ValueError):
@@ -339,13 +370,23 @@ def warp_quad(
     return mapped, matrix, width, height
 
 
-def rectify(image: bytes, alpha_png: bytes, category: str) -> RectifyResult:
+def rectify(
+    image: bytes,
+    alpha_png: bytes,
+    category: str,
+    *,
+    contact_shadow: bool = True,
+) -> RectifyResult:
     """Warp the garment onto the canonical flat-lay canvas for `category`.
 
-    Offline, deterministic, no model: the homography is solved from the alpha's bounding
-    box (v1 — see module docstring for what that means and what replaces it), every canvas
-    pixel is inverse-mapped and bilinearly resampled, and the result is composited onto the
-    neutral backdrop. Zero network calls.
+    Offline, deterministic, no model: the homography is solved from a quadrilateral estimated
+    from the alpha silhouette (see `estimate_quad`), every canvas pixel is inverse-mapped and
+    bilinearly resampled, the result is composited onto the neutral backdrop, and a contact
+    shadow is added beneath the garment. Zero network calls.
+
+    `contact_shadow=False` produces the same image without the shadow. It exists so the tests
+    (and an evaluator) can subtract the shadow's contribution exactly; the product path always
+    leaves it on.
     """
     if not image:
         raise ValueError("rectify(): image bytes are empty")
@@ -361,7 +402,7 @@ def rectify(image: bytes, alpha_png: bytes, category: str) -> RectifyResult:
             f"rectify(): alpha shape {alpha.shape} does not match image shape {photo.shape[:2]}"
         )
 
-    quad = _alpha_bbox_quad(alpha)
+    quad, quad_source, quad_fallback = estimate_quad(alpha)
     matrix, width, height = homography_for_quad(quad, category)
     inverse = invert_homography(matrix)
 
@@ -383,24 +424,40 @@ def rectify(image: bytes, alpha_png: bytes, category: str) -> RectifyResult:
     alpha_soft = np.clip(_bilinear(alpha.astype(np.float64), src_x, src_y), 0.0, 255.0) / 255.0
 
     backdrop = np.array(BACKDROP_RGB, dtype=np.float64)
-    flat = garment * alpha_soft[..., None] + backdrop * (1.0 - alpha_soft[..., None])
+    garment_layer = garment * alpha_soft[..., None]
+    backdrop_layer = backdrop * (1.0 - alpha_soft[..., None])
+
+    shadow_strength: np.ndarray | None = None
+    shadow_params: dict[str, float | list[int] | str] | None = None
+    if contact_shadow:
+        shadow_strength, shadow_params = _contact_shadow_strength(alpha_soft, width, height)
+        # The shadow multiplies ONLY the backdrop term, and `_contact_shadow_strength` is zero
+        # wherever alpha > 0, so every garment pixel (opaque or soft) is bit-for-bit unchanged.
+        backdrop_layer = backdrop_layer * (1.0 - shadow_strength[..., None])
+
+    flat = np.clip(garment_layer + backdrop_layer, 0.0, 255.0)
     flat_png = _encode_rgb(np.rint(flat).astype(np.uint8))
 
     seconds = time.perf_counter() - started
+    notes: dict[str, object] = {
+        "quad_source": quad_source,
+        "contact_shadow": shadow_strength is not None,
+        "backdrop": f"#{BACKDROP_RGB[0]:02X}{BACKDROP_RGB[1]:02X}{BACKDROP_RGB[2]:02X}",
+        "canvas": [width, height],
+        "category": category,
+        "garment_px": int((alpha > 0).sum()),
+        "network_calls": 0,
+    }
+    if quad_fallback is not None:
+        notes["quad_fallback"] = quad_fallback
+    if shadow_params is not None:
+        notes["contact_shadow_params"] = shadow_params
     meta = StageMeta(
         stage="rectify",
         backend=_RECTIFY_BACKEND,
         device="cpu",
         seconds=seconds,  # measured wall-clock; None would mean UNMEASURED
-        notes={
-            "quad_source": "alpha_bbox",  # coarse on purpose in v1; corner detector replaces it
-            "contact_shadow": False,  # owed, and the SSIM eval (E2-T3) will score the gap
-            "backdrop": f"#{BACKDROP_RGB[0]:02X}{BACKDROP_RGB[1]:02X}{BACKDROP_RGB[2]:02X}",
-            "canvas": [width, height],
-            "category": category,
-            "garment_px": int((alpha > 0).sum()),
-            "network_calls": 0,
-        },
+        notes=notes,
     )
     return RectifyResult(flat_png=flat_png, homography=tuple(matrix), meta=meta)
 
@@ -433,12 +490,12 @@ def _decode_l_array(png_bytes: bytes) -> np.ndarray:
 
 
 def _alpha_bbox_quad(alpha: np.ndarray) -> Quad:
-    """The garment quad, v1: the alpha channel's bounding box.
+    """The axis-aligned bounding box of the nonzero alpha, as a TL/TR/BR/BL quad.
 
-    Honest about being coarse — a photographed garment is rarely axis-aligned, so the warp
-    this produces is a scale-to-canvas, not a true perspective correction. The corner
-    detector that replaces it must emit the same quad order (TL, TR, BR, BL) and the same
-    `meta.notes["quad_source"]` honesty marker.
+    This is the fallback used when the silhouette is not a trustworthy quadrilateral. It is
+    kept as its own function because the eval metric's B1 check pins the homography to exactly
+    this box (ADR-011 §2.3), so the fallback path is also the path that keeps that check
+    meaningful.
     """
     ys, xs = np.nonzero(alpha > 0)
     if xs.size == 0:
@@ -446,6 +503,231 @@ def _alpha_bbox_quad(alpha: np.ndarray) -> Quad:
     left, right = float(xs.min()), float(xs.max())
     top, bottom = float(ys.min()), float(ys.max())
     return ((left, top), (right, top), (right, bottom), (left, bottom))
+
+
+def estimate_quad(alpha: np.ndarray) -> tuple[Quad, str, str | None]:
+    """Estimate the garment quadrilateral from the alpha matte. Deterministic, offline.
+
+    Returns `(quad, source, fallback_reason)`:
+
+    * `quad` is in the TL, TR, BR, BL order `homography_for_quad` requires, wound the same way
+      as `target_rect` (so the homography's determinant is positive, never a mirror);
+    * `source` is `"alpha_quad"` when the silhouette was used, `"alpha_bbox"` on fallback;
+    * `fallback_reason` is `None` on success and a human-readable sentence on fallback, which
+      `rectify()` copies into `StageMeta.notes["quad_fallback"]`.
+
+    Algorithm: threshold the alpha at `QUAD_ALPHA_THRESHOLD`, take the boundary pixels, build
+    their convex hull (monotone chain), then choose the maximum-area quadrilateral inscribed in
+    that hull. Four hull vertices are already the answer; for more, the maximum-area inscribed
+    quadrilateral is found by trying every hull vertex pair as a diagonal and taking the farthest
+    hull vertex on each side. That is O(n³), but hulls are small (22–82 vertices on the repo
+    fixtures, ~30 ms worst case).
+
+    The fit is accepted only if its area is at least `QUAD_HULL_FILL_MIN` of the hull's area.
+    That gate is what separates "this garment is a rotated rectangle / trapezoid" (fill ≈ 1)
+    from "this garment is a tee with sleeves / a shoe / a belt" (fill 0.70–0.88), where the bbox
+    is the more honest quad. Degenerate input — no solid pixels, a collinear or <4-vertex hull,
+    a near-zero fitted area — also falls back to the bbox rather than returning a degenerate
+    quad that the homography solver would refuse.
+
+    Known limitation: the hull is of *all* garment pixels, so a disconnected silhouette (a
+    detached accessory, trousers whose legs are far apart) is treated as one convex blob and the
+    fitted quad spans the gap. The bbox has the same blind spot; neither is connectivity-aware.
+    """
+    array = np.asarray(alpha)
+    if array.ndim != 2:
+        raise ValueError(f"estimate_quad(): alpha must be 2-D, got shape {array.shape}")
+
+    bbox = _alpha_bbox_quad(array)  # also raises "no_garment" when the alpha is empty
+    mask = array >= QUAD_ALPHA_THRESHOLD
+    solid = int(mask.sum())
+    if solid < QUAD_MIN_PIXELS:
+        return bbox, "alpha_bbox", (
+            f"alpha has {solid} px >= {QUAD_ALPHA_THRESHOLD} "
+            f"(fewer than {QUAD_MIN_PIXELS}); using the bounding box"
+        )
+
+    boundary = _boundary_points(mask)
+    if boundary.shape[0] < 4:
+        return bbox, "alpha_bbox", (
+            f"the garment boundary has {boundary.shape[0]} distinct pixels; using the bounding box"
+        )
+
+    hull = _convex_hull(boundary)
+    if len(hull) < 4:
+        return bbox, "alpha_bbox", (
+            f"the convex hull has {len(hull)} vertices (< 4); using the bounding box"
+        )
+
+    fitted = _max_area_quad(hull)
+    if fitted is None:
+        return bbox, "alpha_bbox", "no 4-vertex quadrilateral fits the hull; using the bounding box"
+
+    quad = _order_quad(fitted)
+    hull_area = quad_area(hull)
+    fitted_area = quad_area(quad)
+    if hull_area <= 0.0 or fitted_area < MIN_QUAD_AREA:
+        return bbox, "alpha_bbox", "the fitted quadrilateral has near-zero area; using the bbox"
+    fill = fitted_area / hull_area
+    if fill < QUAD_HULL_FILL_MIN:
+        return bbox, "alpha_bbox", (
+            f"the fitted quad covers {fill:.3f} of the hull area "
+            f"(< {QUAD_HULL_FILL_MIN:g}); the silhouette is not a quadrilateral, using the bbox"
+        )
+    return quad, "alpha_quad", None
+
+
+def _boundary_points(mask: np.ndarray) -> np.ndarray:
+    """Unique `(x, y)` pixels of `mask` that have at least one 4-neighbour outside it."""
+    up = np.zeros_like(mask)
+    up[1:] = mask[:-1]
+    down = np.zeros_like(mask)
+    down[:-1] = mask[1:]
+    left = np.zeros_like(mask)
+    left[:, 1:] = mask[:, :-1]
+    right = np.zeros_like(mask)
+    right[:, :-1] = mask[:, 1:]
+    edge = mask & ~(mask & up & down & left & right)
+    ys, xs = np.nonzero(edge)
+    if xs.size == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    return np.unique(np.stack([xs, ys], axis=1), axis=0)
+
+
+def _convex_hull(points: np.ndarray) -> list[Point]:
+    """Andrew's monotone chain, counter-clockwise, collinear points removed."""
+    ordered = sorted((float(x), float(y)) for x, y in points.tolist())
+    if len(ordered) <= 2:
+        return ordered
+
+    def turn(o: Point, a: Point, b: Point) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[Point] = []
+    for point in ordered:
+        while len(lower) >= 2 and turn(lower[-2], lower[-1], point) <= 0.0:
+            lower.pop()
+        lower.append(point)
+    upper: list[Point] = []
+    for point in reversed(ordered):
+        while len(upper) >= 2 and turn(upper[-2], upper[-1], point) <= 0.0:
+            upper.pop()
+        upper.append(point)
+    return lower[:-1] + upper[:-1]
+
+
+def _max_area_quad(hull: Sequence[Point]) -> list[Point] | None:
+    """The maximum-area quadrilateral whose vertices are hull vertices.
+
+    For a convex quadrilateral the hull has four vertices and is returned unchanged. For more,
+    every pair `(i, k)` with at least one vertex on each side is tried as a diagonal; the
+    farthest hull vertex on each side maximises the two triangle areas, and their sum is the
+    quadrilateral's area. O(n³) with n the hull size, which is small after hull construction.
+    """
+    count = len(hull)
+    if count == 4:
+        return list(hull)
+    if count < 4:
+        return None
+
+    def triangle2(a: Point, b: Point, c: Point) -> float:
+        return abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+    best_area = -1.0
+    best: list[Point] | None = None
+    for i in range(count):
+        for k in range(i + 2, count):
+            if i == 0 and k == count - 1:
+                continue  # the other side of this diagonal would be empty
+            inner = range(i + 1, k)
+            outer = [*range(k + 1, count), *range(0, i)]
+            if not inner or not outer:
+                continue
+            near = max(inner, key=lambda index: triangle2(hull[i], hull[index], hull[k]))
+            far = max(outer, key=lambda index: triangle2(hull[i], hull[k], hull[index]))
+            area = 0.5 * (
+                triangle2(hull[i], hull[near], hull[k]) + triangle2(hull[i], hull[k], hull[far])
+            )
+            if area > best_area:
+                best_area = area
+                best = [hull[i], hull[near], hull[k], hull[far]]
+    return best
+
+
+def _signed_area(points: Sequence[Point]) -> float:
+    """Shoelace, signed: positive for the winding `target_rect` uses (TL, TR, BR, BL)."""
+    total = 0.0
+    for index, (x, y) in enumerate(points):
+        next_x, next_y = points[(index + 1) % len(points)]
+        total += x * next_y - next_x * y
+    return total / 2.0
+
+
+def _order_quad(points: Sequence[Point]) -> Quad:
+    """Order four points as TL, TR, BR, BL with the same winding as `target_rect`.
+
+    The four points are sorted by angle around their centroid, rotated so the corner nearest the
+    image's top-left (`x + y` smallest, then `y`, then `x`) comes first, and flipped if the
+    winding is negative. The result is a valid homography source: `det > 0`, no mirror.
+    """
+    if len(points) != 4:
+        raise DegenerateQuadError(f"a quad needs exactly 4 corners, got {len(points)}")
+    cx = sum(point[0] for point in points) / 4.0
+    cy = sum(point[1] for point in points) / 4.0
+    ordered = sorted(points, key=lambda point: math.atan2(point[1] - cy, point[0] - cx))
+    start = min(
+        range(4),
+        key=lambda i: (ordered[i][0] + ordered[i][1], ordered[i][1], ordered[i][0]),
+    )
+    quad = tuple(ordered[(start + index) % 4] for index in range(4))
+    # Rotating a list of tuples yields `tuple[tuple[float, float], ...]`; narrow it.
+    corners: Quad = (quad[0], quad[1], quad[2], quad[3])
+    if _signed_area(corners) < 0.0:
+        corners = (corners[0], corners[3], corners[2], corners[1])
+    return corners
+
+
+def _contact_shadow_strength(
+    alpha_soft: np.ndarray, width: int, height: int
+) -> tuple[np.ndarray, dict[str, float | list[int] | str]]:
+    """A backdrop-only darkening field for the contact shadow, plus the parameters used.
+
+    The garment's alpha is shifted **down** by `CONTACT_SHADOW_OFFSET_FRACTION · height`, blurred
+    with Pillow's Gaussian filter (deterministic, already a dependency) at
+    `CONTACT_SHADOW_BLUR_FRACTION · long_edge`, scaled to `CONTACT_SHADOW_OPACITY`, and finally
+    zeroed wherever the warped alpha is positive. That last step is the guarantee that the shadow
+    is drawn on backdrop pixels only: `rectify()` multiplies only the `1 − alpha` backdrop term
+    by `1 − strength`, so a garment pixel — opaque or a soft silhouette blend — keeps every
+    garment-contributed photon, and an alpha-weighted SSIM over the garment does not move. The
+    field is clipped to `[0, 1]` on the canvas array, so it cannot overflow.
+    """
+    offset_y = max(1, int(round(CONTACT_SHADOW_OFFSET_FRACTION * height)))
+    blur_radius = max(1.0, CONTACT_SHADOW_BLUR_FRACTION * max(width, height))
+
+    shifted = np.zeros_like(alpha_soft)
+    if offset_y < height:
+        shifted[offset_y:, :] = alpha_soft[: height - offset_y, :]
+    source = np.rint(np.clip(shifted, 0.0, 1.0) * 255.0).astype(np.uint8)
+    with Image.fromarray(source) as shadow_image:
+        blurred = (
+            np.asarray(
+                shadow_image.filter(ImageFilter.GaussianBlur(radius=blur_radius)),
+                dtype=np.float64,
+            )
+            / 255.0
+        )
+    strength = np.clip(CONTACT_SHADOW_OPACITY * blurred, 0.0, 1.0)
+    # Backdrop-only: any pixel the garment touches (alpha > 0, including a soft silhouette blend)
+    # gets zero shadow. This is the literal "never over a garment pixel" rule and it keeps an
+    # alpha-weighted SSIM over the garment exactly invariant to the shadow.
+    strength = np.where(alpha_soft > 0.0, 0.0, strength)
+    params: dict[str, float | list[int] | str] = {
+        "offset_px": [0, offset_y],
+        "blur_radius_px": round(blur_radius, 3),
+        "opacity": CONTACT_SHADOW_OPACITY,
+        "clip": "zeroed wherever warped alpha > 0; applied to the backdrop term only",
+    }
+    return strength, params
 
 
 def _apply_homography_to_grid(

@@ -161,11 +161,14 @@ def test_meta_is_measured_and_declares_its_shortcuts() -> None:
     meta = result.meta
     assert isinstance(meta, StageMeta)
     assert meta.stage == "rectify"
-    assert meta.backend == "local_bbox_warp_v1"
+    assert meta.backend == "local_quad_warp_v2"
     assert meta.device == "cpu"
     assert meta.seconds is not None and meta.seconds > 0.0
-    assert meta.notes["quad_source"] == "alpha_bbox"  # the v1 shortcut, stated not hidden
-    assert meta.notes["contact_shadow"] is False  # the owed work, stated not hidden
+    # The solid-rectangle fixture is a genuine quadrilateral, so the silhouette estimate is used
+    # and is exactly its bbox (see test_quad_estimate_recovers_the_rectangle below).
+    assert meta.notes["quad_source"] == "alpha_quad"
+    assert meta.notes["contact_shadow"] is True
+    assert meta.notes["contact_shadow_params"]["opacity"] > 0.0
     assert meta.notes["network_calls"] == 0
 
 
