@@ -24,3 +24,19 @@ Until those keys exist:
    and plan updates.
 
 Do **not** remove this block by faking a webhook response: the 503 is the honest state.
+
+---
+
+**Corrected 2026-12-01 — this block conflates E8-T1 with E8-T2.**
+
+* **E8-T2 is code-complete and testable without a live Stripe account.**
+  `apps/api/routers/webhooks.py` verifies `Stripe-Signature` with local `hmac`/`hashlib` (no
+  network call), dispatches idempotently, and updates plan/quota. `apps/api/tests/test_webhooks.py`
+  passes (5 tests) using a local signing secret (`TEST_SECRET = "whsec_test_known_secret"`); the
+  route returns 503 only when `STRIPE_WEBHOOK_SECRET` is absent.
+* **E8-T1 is not blocked on a key; it is not implemented.** `apps/api/routers/billing.py:48-50`
+  raises 501 with "Stripe credentials are present but the checkout flow (E8-T1) is not implemented
+  yet" even when `STRIPE_SECRET` is set. Checkout needs code, not just credentials.
+
+Real end-to-end acceptance against a live Stripe account is still credential-blocked; the receiver
+code and its offline tests are not.

@@ -4,6 +4,12 @@
 fully implemented and importable; what is missing is the credential and the calibrated quality
 signal, not the logic.
 
+> **Corrected 2026-12-01.** "Not the logic" is true for the FASHN HTTP adapter but not for
+> CatVTON: `infra/modal_vton.py::_render` is an unwritten stub that raises `NotImplementedError`
+> ("`infra/modal_vton.py::_render is a STUB. CatVTON inference is not wired up in this build
+> (E4-T2)`"). E4-T2 therefore needs code (`infra/modal_vton.py`) as well as `MODAL_TOKEN`; the
+> provider table below already records this. The FASHN path is credential-blocked only.
+
 ## What is blocked and why
 
 | Provider | Env var required | Blocker |
