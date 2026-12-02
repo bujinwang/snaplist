@@ -158,6 +158,11 @@ export interface DraftCaptureSeed {
   photo_byte_size?: number;
   photo_sha256?: string;
   photo_filename?: string;
+  /**
+   * ISO timestamp of the shutter tap (E6-T4). Only the live pipeline passes this; mock
+   * captures leave it unset so their behaviour is unchanged.
+   */
+  shutter_at?: string;
 }
 
 export function createDraftItem(
@@ -182,6 +187,7 @@ export function createDraftItem(
       : {}),
     ...(seed.photo_sha256 ? { photo_sha256: seed.photo_sha256 } : {}),
     ...(seed.photo_filename ? { photo_filename: seed.photo_filename } : {}),
+    ...(seed.shutter_at ? { shutter_at: seed.shutter_at } : {}),
     originalColor: pick(ORIGINAL_COLORS, h),
     prettifiedColor: pick(PRETTIFIED_COLORS, h >> 2),
     status: "queued",

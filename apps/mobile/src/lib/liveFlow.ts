@@ -216,6 +216,127 @@ export function withJobDone(
   };
 }
 
+/**
+ * What `prettify_latency_ms` and `attrs_latency_ms` measure in LIVE mode (E6-T4).
+ *
+ * The API exposes ONE job (`kind: "full"` — segment + prettify + attributes) and one
+ * `AssetPack`, so the two client intervals cannot both be derived from the job. They are
+ * deliberately NOT the same number: `docs/PLAN.md` computes `tool_time_ms` as
+ * `prettify_latency_ms + attrs_latency_ms + export_latency_ms`, and `docs/METRICS.md` defines
+ * them as different intervals. Putting the full shutter→result wait on BOTH fields would
+ * double-count it in tool time and inflate `attrs_p90` past its 8 s gate — the exact "number
+ * improves because the data got worse" failure the measurement contract forbids.
+ *
+ *   prettify = shutter → the `GET /v1/items/{id}` response that carries the result, i.e. the
+ *              moment the prettified image and attributes exist in the app. In live mode this
+ *              is the whole machine wait: upload + queue + inference + download.
+ *   attrs    = NOT measured here. `docs/METRICS.md` defines it as "approve tap → attributes
+ *              screen interactive"; this app shows the attributes on the SAME screen as the
+ *              prettified image, before the approve tap, so that interval is ~0 and is set by
+ *              the approve handler, not faked from the job. Leaving it at its stored value
+ *              here avoids inventing a boundary the API does not expose.
+ *
+ * What is NOT included, deliberately:
+ *   - the time the seller spends looking at / editing the screen before deciding (that is
+ *     `fields_touched`, not latency);
+ *   - the review screen's own paint (it renders synchronously from the stored draft), so the
+ *     contract's "on screen" is approximated by "available to the screen". That understates by
+ *     at most one render frame and never fabricates a number.
+ *
+ * Both ends are CLIENT clocks (`DraftItem.shutter_at` at the tap, `Date.now()` when the
+ * completing response arrives), so this is a client measurement and is not exposed to
+ * server/device clock skew. `finishedAtMs` is therefore the caller's observation time, not
+ * `job.finished_at`; the server-side duration is `job_latency_ms`, which is reported separately.
+ *
+ * Both results are clamped to `>= 0` (the contract bound) and floored to whole milliseconds.
+ * When either endpoint is missing or non-finite — a draft captured before this ticket — the
+ * function returns `null` and the caller keeps the stored values instead of pretending a
+ * zero was measured.
+ */
+export function liveLatencies(
+  shutterAtMs: number | null | undefined,
+  finishedAtMs: number | null | undefined,
+): { prettify_latency_ms: number } | null {
+  if (
+    typeof shutterAtMs !== "number" ||
+    !Number.isFinite(shutterAtMs) ||
+    typeof finishedAtMs !== "number" ||
+    !Number.isFinite(finishedAtMs)
+  ) {
+    return null;
+  }
+  const elapsed = Math.max(0, Math.floor(finishedAtMs - shutterAtMs));
+  return { prettify_latency_ms: elapsed };
+}
+
+/**
+ * Apply the live latencies to a completed draft.
+ *
+ * Rules:
+ * 1. Never regress: a computed value below what is already stored is ignored (a later resume
+ *    that re-reads the job cannot make a finished item look faster).
+ * 2. `null` from `liveLatencies` (no shutter timestamp) leaves the stored values untouched.
+ * 3. The result is always `>= 0`.
+ *
+ * This is separate from `withJobDone` so the transition stays the pure status change it was
+ * and the timing rule is testable on its own.
+ */
+export function withLiveLatencies(
+  draft: DraftItem,
+  latencies: { prettify_latency_ms: number; attrs_latency_ms?: number } | null,
+): DraftItem {
+  if (!latencies) return draft;
+  const prettify = Math.max(0, Math.floor(latencies.prettify_latency_ms));
+  // `attrs_latency_ms` is only touched when the caller actually measured the approve-tap
+  // interval. Never write the discovery wait into it — see `liveLatencies`.
+  return {
+    ...draft,
+    prettify_latency_ms: Math.max(draft.prettify_latency_ms, prettify),
+    ...(typeof latencies.attrs_latency_ms === "number"
+      ? {
+          attrs_latency_ms: Math.max(
+            draft.attrs_latency_ms,
+            Math.max(0, Math.floor(latencies.attrs_latency_ms)),
+          ),
+        }
+      : {}),
+  };
+}
+
+/**
+ * `prettify_latency_ms` / `attrs_latency_ms` for a finished live job.
+ *
+ * Kept as one call so the provider cannot accidentally set one field and forget the other.
+ * `shutterAt` is the draft's ISO `shutter_at`; `nowMs` is the local clock read when the
+ * completing response arrived. The `job` argument is accepted so the call site reads as
+ * "latencies for this job", but no server timestamp is used — see `liveLatencies` for why.
+ */
+/**
+ * `attrs_latency_ms` at the approve tap (E6-T4).
+ *
+ * `docs/METRICS.md` defines this as "approve tap → attributes screen interactive". In this
+ * app the attributes are already rendered on the same screen as the prettified image before
+ * the seller taps Approve, so the honest interval is the render that the tap immediately
+ * triggers — under one frame, and always `>= 0`. It is measured from a caller-supplied monotonic
+ * `startMs`/`endMs` pair rather than copied from the job's discovery wait; that keeps the
+ * `attrs_p90 <= 8 s` gate meaningful instead of letting a slow pipeline masquerade as slow
+ * seller review time.
+ */
+export function attrsLatencyMs(startMs: number, endMs: number): number {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0;
+  return Math.max(0, Math.floor(endMs - startMs));
+}
+
+export function liveLatenciesForJob(
+  shutterAt: string | undefined,
+  _job: JobResponse,
+  nowMs: number,
+): { prettify_latency_ms: number } | null {
+  const shutterMs = Date.parse(shutterAt ?? "");
+  if (!Number.isFinite(shutterMs)) return null;
+  return liveLatencies(shutterMs, nowMs);
+}
+
 /** An unknown / absent reason degrades to `internal` — never shown to the seller verbatim. */
 export function coerceReasonCode(raw: string | null | undefined): ReasonCode {
   const known: readonly ReasonCode[] = [

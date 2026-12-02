@@ -55,11 +55,14 @@ const flow = nodeRequire(join(scratch, "lib", "liveFlow.js"));
 
 const {
   MAX_COLORS,
+  attrsLatencyMs,
   capColors,
   coerceReasonCode,
   createInputFor,
   idempotencyKeyFor,
   jobLatencyMs,
+  liveLatencies,
+  liveLatenciesForJob,
   nextLiveStep,
   reconcileCreate,
   retryDraft,
@@ -67,6 +70,7 @@ const {
   withJobDone,
   withJobFailed,
   withJobRunning,
+  withLiveLatencies,
   withQuotaBlock,
   withUploadFailure,
   withUploadSuccess,
@@ -377,4 +381,152 @@ test("colors are capped at the server's maximum of three", () => {
     "white",
     "navy",
   ]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Live client latencies (E6-T4 emission duty)
+//
+// The defect these pin: in live mode the draft pipeline never measured the client interval, so
+// `prettify_approved` carried zero `prettify_latency_ms` and tool time was silently understated.
+// The contract wants shutter -> image available (prettify) and approve-tap -> attributes
+// interactive (attrs). The API exposes one `full` job, so the honest split is: measure the
+// shutter->result interval as prettify, and leave attrs to the approve handler (in this app the
+// attributes are already on screen before the tap, so that interval is ~0). Reporting the full
+// interval on BOTH fields would double-count it in tool_time_ms — these tests pin that they do
+// not, plus the bounds and the no-regress rule.
+// ---------------------------------------------------------------------------------------------
+
+const DONE_JOB = {
+  id: "j",
+  item_id: "i",
+  kind: "full",
+  state: "done",
+  reason_code: null,
+  attempts: 1,
+  progress: 1,
+  error_detail: null,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:20Z",
+  started_at: "2026-01-01T00:00:02Z",
+  finished_at: "2026-01-01T00:00:20Z",
+};
+
+test("a live completion yields non-zero, contract-consistent latencies", () => {
+  const shutterAt = "2026-01-01T00:00:00.000Z";
+  // The completing response arrives 12.4 s after the shutter (local clock, same domain).
+  const nowMs = Date.parse(shutterAt) + 12_400;
+  const lat = liveLatenciesForJob(shutterAt, DONE_JOB, nowMs);
+
+  assert.ok(lat, "a shutter timestamp must produce a measurement, not null");
+  assert.equal(lat.prettify_latency_ms, 12_400);
+  // The discovery interval MUST NOT be copied into attrs: tool time sums the two fields, so
+  // doing that would double-count the wait and inflate attrs_p90 past its 8 s gate.
+  assert.equal(lat.attrs_latency_ms, undefined);
+  const v = lat.prettify_latency_ms;
+  assert.equal(typeof v, "number");
+  assert.ok(Number.isInteger(v), `latency ${v} must be a whole millisecond`);
+  assert.ok(v >= 0, `latency ${v} must satisfy the contract's >= 0 bound`);
+  assert.ok(v > 0, "a live completion must not report a zero prettify latency");
+});
+
+test("live latencies use client clocks only, so a skewed server finished_at cannot fake a value", () => {
+  const shutterAt = "2026-01-01T00:00:00.000Z";
+  // Server clock says the job finished 3 s after its start, but that is not what the client
+  // waited for. The measurement must be the local observation interval.
+  const nowMs = Date.parse(shutterAt) + 9_000;
+  const skewed = { ...DONE_JOB, finished_at: "2026-01-01T00:00:03Z" };
+  assert.equal(liveLatenciesForJob(shutterAt, skewed, nowMs).prettify_latency_ms, 9_000);
+});
+
+test("the latency clock is monotonic: an earlier observation never shrinks a stored value", () => {
+  const done = draft({
+    status: "done",
+    prettify_latency_ms: 12_000,
+    attrs_latency_ms: 12_000,
+  });
+  // A resume re-observes the same completion with a smaller interval (e.g. a clock adjustment
+  // or an earlier timestamp). The stored value must not regress.
+  const earlier = withLiveLatencies(done, { prettify_latency_ms: 4_000 });
+  assert.equal(earlier.prettify_latency_ms, 12_000);
+  assert.equal(earlier.attrs_latency_ms, 12_000, "an omitted attrs value must be left alone");
+
+  // A later, larger observation does win — a resumed job that took longer is reported honestly.
+  const later = withLiveLatencies(done, { prettify_latency_ms: 15_000 });
+  assert.equal(later.prettify_latency_ms, 15_000);
+  assert.equal(later.attrs_latency_ms, 12_000, "attrs stays observation-only");
+});
+
+test("latencies satisfy the >= 0 bound even when the clock runs backwards", () => {
+  const lat = liveLatencies(10_000, 5_000);
+  assert.equal(lat.prettify_latency_ms, 0);
+  assert.ok(lat.prettify_latency_ms >= 0);
+
+  // A negative value handed to withLiveLatencies is floored, never stored.
+  const done = draft({ status: "done", prettify_latency_ms: 0, attrs_latency_ms: 0 });
+  const clamped = withLiveLatencies(done, { prettify_latency_ms: -500, attrs_latency_ms: -1 });
+  assert.equal(clamped.prettify_latency_ms, 0);
+  assert.equal(clamped.attrs_latency_ms, 0);
+});
+
+test("a draft with no shutter timestamp keeps its stored latencies instead of reporting 0", () => {
+  // Persisted before E6-T4: no shutter_at. Reporting 0 would be the very understatement this
+  // ticket removes, so the measurement is null and the draft is returned unchanged.
+  assert.equal(liveLatenciesForJob(undefined, DONE_JOB, Date.now()), null);
+  assert.equal(liveLatenciesForJob("not-a-date", DONE_JOB, Date.now()), null);
+  const untouched = draft({ status: "done", prettify_latency_ms: 0, attrs_latency_ms: 0 });
+  assert.equal(withLiveLatencies(untouched, null), untouched);
+});
+
+test("the full live transition: done + measured latencies are persisted together", () => {
+  const shutterAt = "2026-01-01T00:00:00.000Z";
+  const nowMs = Date.parse(shutterAt) + 8_000;
+  const lat = liveLatenciesForJob(shutterAt, DONE_JOB, nowMs);
+  const done = withLiveLatencies(
+    withJobDone(draft({ status: "running", upload_state: "uploaded" }), ATTRS, 18_000),
+    lat,
+  );
+  assert.equal(done.status, "done");
+  assert.equal(done.job_latency_ms, 18_000, "server latency is reported separately");
+  assert.equal(done.prettify_latency_ms, 8_000);
+  assert.equal(done.attrs_latency_ms, 0, "attrs is not derived from the discovery wait");
+  assert.deepEqual(done.attributes, ATTRS);
+});
+
+test("mock behaviour is unchanged: the mock pipeline sets its own simulated latencies", () => {
+  // The mock path never goes through liveLatencies; createDraftItem's defaults are still 0 and
+  // the mock pipeline overwrites them with mockLatencies(). This pins the defaults so a future
+  // change to live mode cannot leak into mock mode's contract.
+  const fresh = draft();
+  assert.equal(fresh.prettify_latency_ms, 0);
+  assert.equal(fresh.attrs_latency_ms, 0);
+  assert.equal(fresh.shutter_at, undefined, "mock captures carry no shutter timestamp");
+});
+
+// ---------------------------------------------------------------------------------------------
+// attrs_latency_ms is the APPROVE-TAP interval, not the discovery wait
+// ---------------------------------------------------------------------------------------------
+
+test("attrs_latency_ms measures the approve tap, not the pipeline", () => {
+  // METRICS.md: "approve tap -> attributes screen interactive". The pipeline wait is
+  // prettify_latency_ms; copying it into attrs would double-count tool_time_ms.
+  assert.equal(attrsLatencyMs(1_000, 1_005), 5);
+  assert.equal(attrsLatencyMs(1_000, 1_000), 0, "a same-frame render is honestly zero");
+  assert.equal(attrsLatencyMs(1_000, 900), 0, "a backwards clock cannot go negative");
+  assert.equal(attrsLatencyMs(Number.NaN, 1_000), 0, "a non-finite clock yields zero, not NaN");
+});
+
+test("withLiveLatencies never copies the discovery wait into attrs", () => {
+  const live = liveLatencies(
+    Date.parse("2026-01-01T00:00:00.000Z"),
+    Date.parse("2026-01-01T00:00:30.000Z"),
+  );
+  assert.equal(live.prettify_latency_ms, 30_000);
+  assert.equal(live.attrs_latency_ms, undefined);
+
+  const done = withLiveLatencies(
+    draft({ status: "done", prettify_latency_ms: 0, attrs_latency_ms: 0 }),
+    live,
+  );
+  assert.equal(done.prettify_latency_ms, 30_000);
+  assert.equal(done.attrs_latency_ms, 0, "the 30 s wait must not be charged as review time");
 });

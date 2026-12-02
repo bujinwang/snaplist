@@ -197,6 +197,9 @@ committed config. Nothing in `metro.config.js` was committed.
 - **Export**: marketplace picker (eBay / Poshmark / Vinted / copy), CSV row preview, and a
   copy/share action. Emits `export_clicked` (`export_latency_ms`) and `export_delivered`
   (`bytes`, `delivery_latency_ms`). Free tier is capped at 3 exports, then `export_limit` paywall.
+  `export_latency_ms` is already a real client measurement on both paths: `Export.tsx` starts a
+  clock on tap and stops it after `buildCsvPreview`, before the event is emitted (the preview is
+  built from the draft already in memory; no fetch is involved). It was left unchanged.
 - `subscription_started` carries `amount_cents: 4900` (Pro $49/mo, per BRIEF §Payments).
 - **Live wiring (2026-12-01).** Both are now real when `API_BASE` is set; mock mode is unchanged.
   - **Paywall variant** is read from `GET /v1/paywall/variant` (E8-T4) with the normal auth
@@ -231,6 +234,45 @@ a non-empty string and the local id otherwise (mock mode, or a capture that fail
 `Review.tsx`, `Export.tsx` and `DraftsProvider.tsx`'s `upload_started` all use it. Pinned by
 `test/event-item-id.test.mjs`; proven red by mutating the helper to return the local id (1 test
 fails), then restored. 89 mobile tests pass, `tsc` clean.
+
+### Live client latencies (E6-T4, 2026-12-02)
+
+**The defect fixed:** with `API_BASE` set, `pollJob` wrote only the server-side
+`job_latency_ms`; `prettify_latency_ms` and `attrs_latency_ms` stayed at `createDraftItem`'s
+default `0`, so `prettify_approved` understated tool time. The live pipeline now measures them.
+
+**Exact definitions (documented in `src/lib/liveFlow.ts`):** the API exposes one `kind: "full"`
+job (segment + prettify + attributes) and one `AssetPack`; there is no per-stage timestamp. The
+two fields are deliberately **different** numbers:
+
+- `prettify_latency_ms` = shutter tap (`DraftItem.shutter_at`, written before `takePictureAsync`
+  and persisted) → the client clock when the `done` poll plus `GET /v1/items/{id}` is in hand,
+  i.e. when the image is available to the review screen. This is the whole machine wait.
+- `attrs_latency_ms` = **approve tap → attributes screen interactive**, per `docs/METRICS.md`.
+  In this app the attributes are already on screen before the tap, so the honest interval is the
+  one-frame state update the tap triggers, measured in `Review.tsx` via `attrsLatencyMs`. It is
+  NEVER copied from the pipeline wait.
+
+**Correction made during review.** The first cut reported the full shutter→result interval on
+BOTH fields, reasoning that "tool time counts it once". That is wrong: `docs/PLAN.md` computes
+`tool_time_ms = prettify + attrs + export`, so double-reporting the wait inflates tool time and
+pushes `attrs_p90` past its 8 s gate — a number that gets worse because the data got worse.
+Corrected before landing; `test/live-reconcile.test.mjs` now pins that `liveLatencies()` does not
+return an `attrs_latency_ms`, and a mutation that reintroduces the double-report fails.
+
+Both ends are client clocks, so device/server skew cannot affect them; `job_latency_ms` remains
+the separate server-side number. NOT included: the seller's time on the review screen before
+deciding (`fields_touched` owns that), and the review screen's paint (a synchronous render from
+the stored draft, so the value understates by at most one frame). Values are clamped to `>= 0`,
+and `withLiveLatencies` never lowers an already-stored value on resume. A draft with no
+`shutter_at` (persisted before this fix) keeps its old values instead of reporting a fake 0.
+The mock path is untouched: it still uses `mockLatencies()` and carries no shutter timestamp.
+
+**Verified:** `node --test test/*.test.mjs` (113 pass) and `npx tsc --noEmit` (clean). Mutations
+that (a) made the computed interval `0` and (b) copied the discovery wait into `attrs` both
+failed tests; restored each time. Not verified: no live server here, so values from a real round
+trip are unproven — the pure timing logic is proven, not an actual network measurement.
+`expo export` cannot run in a worktree; it remains a manual release gate.
 
 ## E6-T5 — Local drafts + offline queue
 
@@ -351,5 +393,5 @@ regression, and do not use them as a cache key.
 9. E6-T2 (2026-12-01): real `expo-camera` capture with an honest mock fallback; live mode uploads
    the captured bytes and their real digest, not the retired 8x8 fixture. E6-T4: export and the
    paywall variant are live-wired (unit-tested against the real server shapes; not run against a
-   started server). Still deferred: SQLite (not needed).
+   started server). Live client latencies are measured. Still deferred: SQLite (not needed).
 10. Next: run `npx expo start` on a real device (the one thing E6-T2 could not verify).

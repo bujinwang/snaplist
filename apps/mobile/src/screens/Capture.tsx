@@ -121,6 +121,10 @@ export function CaptureScreen(): JSX.Element {
     busyRef.current = true;
     setCaptureError(null);
     setShutter("capturing");
+    // E6-T4: the shutter tap starts the client latency clock. It is taken BEFORE
+    // `takePictureAsync`, so the camera's capture time is inside `prettify_latency_ms` rather
+    // than silently excluded. The draft only uses it in live mode; mock mode ignores it.
+    const shutterAt = new Date().toISOString();
 
     try {
       let cameraUri: string | undefined;
@@ -145,11 +149,11 @@ export function CaptureScreen(): JSX.Element {
 
       // The provider persists the photo (when there is one) and only then commits the draft.
       if (mode === "single") {
-        const res = await drafts.capture("single", undefined, cameraUri);
+        const res = await drafts.capture("single", undefined, cameraUri, shutterAt);
         if (res.quotaExceeded) setQuotaItemId(res.itemId);
       } else {
         const nextIndex = drafts.items.filter((it) => it.capture_mode === "batch").length;
-        const res = await drafts.capture("batch", nextIndex, cameraUri);
+        const res = await drafts.capture("batch", nextIndex, cameraUri, shutterAt);
         if (res.quotaExceeded) setQuotaItemId(res.itemId);
       }
     } catch (err) {
