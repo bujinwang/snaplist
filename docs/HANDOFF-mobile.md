@@ -85,15 +85,47 @@ Scope rule: stay in `apps/mobile/`. Reads `packages/shared` vocabulary and the A
 
 ## E6-T4 — On-model + Export
 
-- **On-model**: Pro paywall (`paywall_impression` emitted once by `<PaywallCard>` with a
-  deterministic mock variant — the real variant is server-assigned, E8-T4), then a **one-time
-  consent gate that quotes `docs/templates/consent-copy.md` v1.0 verbatim** (the vton request
-  cannot be made until acknowledged), a model-card picker, and a slot showing
+- **On-model**: Pro paywall (`paywall_impression` emitted once by `<PaywallCard>`), then a
+  **one-time consent gate that quotes `docs/templates/consent-copy.md` v1.0 verbatim** (the vton
+  request cannot be made until acknowledged), a model-card picker, and a slot showing
   not_requested / rendering / ready. It is its own route, so it **never blocks review** (ADR-004).
 - **Export**: marketplace picker (eBay / Poshmark / Vinted / copy), CSV row preview, and a
   copy/share action. Emits `export_clicked` (`export_latency_ms`) and `export_delivered`
   (`bytes`, `delivery_latency_ms`). Free tier is capped at 3 exports, then `export_limit` paywall.
 - `subscription_started` carries `amount_cents: 4900` (Pro $49/mo, per BRIEF §Payments).
+- **Live wiring (2026-12-01).** Both are now real when `API_BASE` is set; mock mode is unchanged.
+  - **Paywall variant** is read from `GET /v1/paywall/variant` (E8-T4) with the normal auth
+    header, and `paywall_impression` carries the server's `{variant}`. A failed or malformed read
+    renders the card and **skips the impression** for that show — it never substitutes the mock
+    hash, because a wrong variant corrupts the A/B comparison (ADR-005 §2). Mock mode keeps the
+    deterministic subject hash.
+  - **Export** calls `POST /v1/exports` with `{marketplace, item_ids:[server_item_id]}` and shows
+    the returned `csv`; `requires_manual_columns` / refused rows / warnings are surfaced. The
+    preview before the tap is still the offline estimator (`../lib/csv`); it is replaced by the
+    server's file on success. `export_clicked` fires before the request; `export_delivered` fires
+    **only** when a non-empty CSV came back — a 402 / 422 / transport failure / empty 200 emits
+    `export_clicked` alone (CONTRACTS §7 "attempt is not success"). A 402 opens the export-limit
+    wall. The pure rules live in `src/lib/exportFlow.ts` and are covered by
+    `test/export-paywall-live.test.mjs`.
+  - **Not verified end-to-end:** the server was not started; request/response shapes are pinned
+    against `apps/api/routers/{exports,usage}.py` and `responses.py` by unit tests with a fake
+    `fetch`, not by a live round trip.
+
+**Bug found while wiring the live path (2026-12-01): events carried the wrong `item_id`.**
+`POST /v1/events` binds `item_id` to the caller — it looks the uuid up with
+`repository.get_item(..., user_id=caller.user_id)` and answers **404** for anything it cannot
+resolve (`apps/api/routers/events.py`, rule 3). Every screen was emitting the **local**
+`DraftItem.item_id`, a client-side screen key the server has never seen. In live mode that is a
+404 on `upload_started` / `prettify_approved` / `attributes_edited` / `export_clicked` /
+`export_delivered`, and `analytics.ts` drops a failed send with only a console warning, so the
+whole funnel was lost silently — and the per-item reports (`activation_items_exported_7d`,
+`tool_time_ms`) join on the id, so a mixed stream would split one item in two.
+
+Fix: one helper, `eventItemId(item)` in `src/lib/liveFlow.ts`, returns `server_item_id` when it is
+a non-empty string and the local id otherwise (mock mode, or a capture that failed before create).
+`Review.tsx`, `Export.tsx` and `DraftsProvider.tsx`'s `upload_started` all use it. Pinned by
+`test/event-item-id.test.mjs`; proven red by mutating the helper to return the local id (1 test
+fails), then restored. 89 mobile tests pass, `tsc` clean.
 
 ## E6-T5 — Local drafts + offline queue
 
@@ -182,8 +214,8 @@ regression, and do not use them as a cache key.
   unchanged when env is absent. `@snaplist/shared` is still NOT imported — the analytics vocabulary
   is a local typed mirror of `packages/shared/src/analytics.ts` (must not drift), because CI runs
   `lint_ts` before `test_js` builds `packages/shared/dist` and `dist/` is gitignored.
-- **`paywall_variant` is a deterministic mock** derived from a hash of the subject. The API must
-  return the sticky server-assigned variant (E8-T4).
+- **`paywall_variant` is now read from the server** in live mode (`GET /v1/paywall/variant`); the
+  deterministic subject hash is mock-mode only (see E6-T4 "Live wiring").
 - **On-model renders are mock**: `requestOnModel` only flips local state. Real renders are BLOCKED
   on `FASHN_API_KEY` / `MODAL_TOKEN` — see `packages/vision/BLOCKED.md`.
 
@@ -197,5 +229,6 @@ regression, and do not use them as a cache key.
 6. On-model quotes the E9 consent block verbatim and gates the render on acknowledgement.
 7. Offline queue persists and resumes; the 4th capture is saved, not lost.
 8. Batch is per-item with partial success and per-row retry.
-9. Deferred: real camera native module, SQLite (not needed), server-assigned paywall variant.
+9. Deferred: real camera native module, SQLite (not needed). Export + paywall variant are live-wired
+   (unit-tested against the real server shapes; not run against a started server).
 10. Next: install `expo-camera` when the registry recovers, then run `npx expo start` on a device.

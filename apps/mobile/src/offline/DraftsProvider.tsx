@@ -53,6 +53,7 @@ import {
   capColors,
   errorMessage,
   idempotencyKeyFor,
+  eventItemId,
   jobLatencyMs,
   nextLiveStep,
   reconcileCreate,
@@ -228,7 +229,9 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
           if (firstCreate) {
             const current = itemsRef.current.find((d) => d.item_id === itemId) ?? draft;
             track("upload_started", {
-              item_id: created.item_id,
+              // The server id: `/v1/events` 404s an item id it cannot resolve for the caller,
+              // and the local draft key was never sent to the server. See `eventItemId`.
+              item_id: eventItemId({ item_id: itemId, server_item_id: created.item_id }),
               source: "camera",
               capture_mode: current.capture_mode,
               ...(current.capture_mode === "batch" && current.batch_index !== undefined
