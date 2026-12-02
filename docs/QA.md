@@ -1454,6 +1454,13 @@ two metrics this checkout can measure are:
 | segmentation mean IoU | 0.9299 | 20 | references are in the ADR-010 **machine tier** (`ai:google-ai-mode-nano-banana` + `algorithmic:matting`; three-tier tally: hand-drawn 0/20, AI-assisted point-reviewed 0/20, machine-made 20/20) — a pipeline check, not the E1-T4 DoD number (worst case 0.6053) |
 | prettify SSIM (inside mask) | 0.9936 | 9 | SSIM of the output against its own input on fixtures with synthetic labels; 1.0 means nothing changed, so it is a destruction budget, not a cleaning score |
 
+> **Corrected 2026-12-01.** The segmentation-IoU row above is the 2026-11-08 measurement on the
+> references then on disk. The current register is not machine-only:
+> `evals/golden-review/point_review_register.json` records 20/20 `reviewed` with
+> `provenance: ai-assisted:birefnet+point-reviewed` and the edit-distance threshold `SET`, so
+> `python -m evals.tools.validate_point_reviews` prints "U1 MET". The 0.9299 value is left as the
+> dated measurement; it was not re-measured on the re-made masks here.
+
 Baselining either one would convert a self-referential measurement into "the bar", and every
 later `PASS` would hide the caveat that the report body carries. The same reasoning applies to
 the cost cells: with no `cost.md`, no paid run and no production `usage_events`, the honest
