@@ -37,6 +37,7 @@ import { PaywallCard } from "./Paywall";
 import { buildCsvPreview, csvBytes } from "../lib/csv";
 import { hasApi } from "../lib/env";
 import { api } from "../lib/api";
+import { eventItemId } from "../lib/liveFlow";
 import {
   runLiveExport,
   toMarketplaceWire,
@@ -172,7 +173,7 @@ export function ExportScreen(): JSX.Element {
     const exportLatency = Date.now() - start;
 
     track("export_clicked", {
-      item_id: selectedItem.item_id,
+      item_id: eventItemId(selectedItem),
       marketplace,
       row_count: 1,
       export_latency_ms: exportLatency,
@@ -181,7 +182,7 @@ export function ExportScreen(): JSX.Element {
     await delay(300); // simulate writing/downloading the file
     const bytes = csvBytes(preview);
     track("export_delivered", {
-      item_id: selectedItem.item_id,
+      item_id: eventItemId(selectedItem),
       marketplace,
       row_count: 1,
       bytes,

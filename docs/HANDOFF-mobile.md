@@ -61,6 +61,22 @@ Scope rule: stay in `apps/mobile/`. Reads `packages/shared` vocabulary and the A
     against `apps/api/routers/{exports,usage}.py` and `responses.py` by unit tests with a fake
     `fetch`, not by a live round trip.
 
+**Bug found while wiring the live path (2026-12-01): events carried the wrong `item_id`.**
+`POST /v1/events` binds `item_id` to the caller — it looks the uuid up with
+`repository.get_item(..., user_id=caller.user_id)` and answers **404** for anything it cannot
+resolve (`apps/api/routers/events.py`, rule 3). Every screen was emitting the **local**
+`DraftItem.item_id`, a client-side screen key the server has never seen. In live mode that is a
+404 on `upload_started` / `prettify_approved` / `attributes_edited` / `export_clicked` /
+`export_delivered`, and `analytics.ts` drops a failed send with only a console warning, so the
+whole funnel was lost silently — and the per-item reports (`activation_items_exported_7d`,
+`tool_time_ms`) join on the id, so a mixed stream would split one item in two.
+
+Fix: one helper, `eventItemId(item)` in `src/lib/liveFlow.ts`, returns `server_item_id` when it is
+a non-empty string and the local id otherwise (mock mode, or a capture that failed before create).
+`Review.tsx`, `Export.tsx` and `DraftsProvider.tsx`'s `upload_started` all use it. Pinned by
+`test/event-item-id.test.mjs`; proven red by mutating the helper to return the local id (1 test
+fails), then restored. 89 mobile tests pass, `tsc` clean.
+
 ## E6-T5 — Local drafts + offline queue
 
 - `DraftsProvider` is the single source of truth for items; every change is persisted.
