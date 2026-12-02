@@ -29,6 +29,8 @@ import {
 } from "../offline/consent";
 import { PaywallCard } from "./Paywall";
 import { failureCopy } from "../lib/failureCopy";
+import { hasApi } from "../lib/env";
+import { visibleOnModelState } from "../lib/onModel";
 
 interface ModelCard {
   id: string;
@@ -76,7 +78,14 @@ export function OnModelScreen(): JSX.Element {
   const selectedItem =
     reviewable.find((it) => it.item_id === selectedItemId) ?? reviewable[0] ?? null;
 
-  const onModelState = selectedItem?.on_model_state ?? "not_requested";
+  // Live mode must never paint "ready" for an invented `mock://` URL. `visibleOnModelState`
+  // degrades a stale simulated ready state to "not_requested"; mock mode is untouched.
+  const onModelState = visibleOnModelState(
+    selectedItem?.on_model_state ?? "not_requested",
+    selectedItem?.on_model_urls ?? [],
+    hasApi,
+  );
+  const onModelError = selectedItem?.on_model_error;
   const vtonFailed = selectedItem?.vton_status === "failed";
 
   const render = (): void => {
@@ -93,7 +102,11 @@ export function OnModelScreen(): JSX.Element {
       <Text style={styles.h}>On-model</Text>
 
       {!drafts.isPro ? (
-        <PaywallCard trigger="on_model" onUpgrade={drafts.upgradeToPro} />
+        <PaywallCard
+          trigger="on_model"
+          quota={drafts.quota}
+          onUpgrade={drafts.upgradeToPro}
+        />
       ) : null}
 
       {/* E9-T3: the vton job must not be enqueued before this is acknowledged. */}
@@ -176,6 +189,15 @@ export function OnModelScreen(): JSX.Element {
               </View>
             ) : null}
           </View>
+
+          {/* An honest result from the real on-model route (501/402 -> "not available yet").
+              This is NOT the §6 vton_rejected story: nothing was rendered or charged. */}
+          {onModelError ? (
+            <View style={styles.errorBox}>
+              <Text style={styles.errorTitle}>On-model is not available yet</Text>
+              <Text style={styles.errorBody}>{onModelError}</Text>
+            </View>
+          ) : null}
 
           {vtonFailed && selectedItem ? (
             <View style={styles.errorBox}>

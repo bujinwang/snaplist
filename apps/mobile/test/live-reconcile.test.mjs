@@ -59,14 +59,18 @@ const {
   capColors,
   coerceReasonCode,
   createInputFor,
+  fetchAssetPackWithRetry,
   idempotencyKeyFor,
   jobLatencyMs,
   liveLatencies,
   liveLatenciesForJob,
+  mergeLoadedDrafts,
   nextLiveStep,
   reconcileCreate,
   retryDraft,
+  shouldResumeOnReconnect,
   withCreateFailure,
+  withItemFetchPending,
   withJobDone,
   withJobFailed,
   withJobRunning,
@@ -316,6 +320,157 @@ test("retry in mock mode only rewinds the simulated pipeline", () => {
   assert.equal(retried.status, "queued");
   assert.equal(retried.reason_code, undefined);
   assert.equal(retried.idempotency_key, "upload-12345");
+});
+
+// ---------------------------------------------------------------------------------------------
+// A `done` job whose AssetPack GET fails must stay resumable (E6-T4 follow-up)
+//
+// The defect: once `job.state === "done"`, a transient `GET /v1/items/{id}` failure called
+// `withJobFailed("internal")`. Retry then classified it as a dead job (failed + uploaded +
+// server ids) and minted a NEW item with a NEW idempotency key — a second quota unit for one
+// garment whose job had succeeded.
+// ---------------------------------------------------------------------------------------------
+
+const PACK = { item_id: CREATE.item_id, attributes: ATTRS };
+
+function uploadedDraft() {
+  return withUploadSuccess(reconcileCreate(draft(), CREATE));
+}
+
+test("a transient AssetPack GET failure is retried and recovers", async () => {
+  let calls = 0;
+  const client = {
+    getItem: async () => {
+      calls += 1;
+      if (calls < 3) throw new Error("502 bad gateway");
+      return PACK;
+    },
+  };
+
+  const result = await fetchAssetPackWithRetry({
+    client,
+    itemId: CREATE.item_id,
+    attempts: 3,
+    backoffMs: 10,
+    sleep: async () => {},
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(calls, 3, "the GET must be retried, not failed on the first hiccup");
+  assert.deepEqual(result.attributes, ATTRS);
+});
+
+test("null attributes on a finished job are retried like a transient GET failure", async () => {
+  let calls = 0;
+  const client = {
+    getItem: async () => {
+      calls += 1;
+      return calls < 2 ? { ...PACK, attributes: null } : PACK;
+    },
+  };
+
+  const result = await fetchAssetPackWithRetry({
+    client,
+    itemId: CREATE.item_id,
+    attempts: 3,
+    backoffMs: 10,
+    sleep: async () => {},
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(calls, 2);
+});
+
+test("an exhausted AssetPack GET leaves the draft resumable instead of failing it", async () => {
+  const client = {
+    getItem: async () => {
+      throw new Error("502 bad gateway");
+    },
+  };
+
+  const result = await fetchAssetPackWithRetry({
+    client,
+    itemId: CREATE.item_id,
+    attempts: 2,
+    backoffMs: 10,
+    sleep: async () => {},
+  });
+  assert.equal(result.ok, false);
+
+  const pending = withItemFetchPending(uploadedDraft(), result.message);
+  assert.equal(pending.status, "running", "not a terminal failure");
+  assert.equal(pending.reason_code, undefined);
+  assert.equal(pending.last_error, result.message);
+  assert.equal(pending.server_item_id, CREATE.item_id, "server ids are kept");
+  assert.equal(pending.server_job_id, CREATE.job_id);
+  assert.equal(pending.upload_state, "uploaded");
+  // The resume path re-polls the already-done job and re-fetches the item.
+  assert.equal(nextLiveStep(pending), "poll");
+  // And Retry cannot mint a second quota unit for this draft.
+  const retried = retryDraft(pending, true);
+  assert.equal(retried.server_item_id, CREATE.item_id);
+  assert.equal(retried.server_job_id, CREATE.job_id);
+  assert.equal(retried.idempotency_key, "upload-12345");
+  assert.equal(nextLiveStep(retried), "poll", "a retry must never create a new item here");
+});
+
+test("the genuine terminal job failure still retries as a new item with a new key", () => {
+  // The pre-existing rule this fix must NOT weaken: a `failed` job is dead.
+  const failedJob = withJobFailed(uploadedDraft(), "bad_photo");
+  assert.equal(failedJob.status, "failed");
+  const retried = retryDraft(failedJob, true);
+  assert.equal(retried.server_item_id, undefined);
+  assert.equal(retried.server_job_id, undefined);
+  assert.notEqual(retried.idempotency_key, "upload-12345");
+  assert.equal(nextLiveStep(retried), "create");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Reconnect: a terminal failed job is not re-polled (E6-T4 follow-up)
+// ---------------------------------------------------------------------------------------------
+
+test("reconnect skips a failed live job but keeps mock-mode retry behaviour", () => {
+  const failed = draft({ status: "failed", reason_code: "bad_photo" });
+  assert.equal(shouldResumeOnReconnect(failed, true), false);
+  assert.equal(shouldResumeOnReconnect(failed, false), true, "mock mode is unchanged");
+
+  assert.equal(shouldResumeOnReconnect(uploadedDraft(), true), true, "a done-able job polls");
+  assert.equal(
+    shouldResumeOnReconnect(draft({ status: "queued" }), true),
+    true,
+    "a draft with no server ids still replays its create",
+  );
+  assert.equal(shouldResumeOnReconnect(draft({ status: "done" }), true), false);
+  assert.equal(
+    shouldResumeOnReconnect({ ...failed, blocked_by_quota: true }, true),
+    false,
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Draft-load race: a capture committed while disk loads must survive (E6-T4 follow-up)
+// ---------------------------------------------------------------------------------------------
+
+test("load merge keeps a capture committed during the disk read", () => {
+  const persisted = draft({ item_id: "persisted-1" });
+  const capturedDuringLoad = draft({ item_id: "captured-1", status: "running" });
+
+  const merged = mergeLoadedDrafts([capturedDuringLoad], [persisted]);
+  assert.deepEqual(
+    merged.map((it) => it.item_id),
+    ["captured-1", "persisted-1"],
+    "the in-memory capture is kept and the persisted rows follow",
+  );
+});
+
+test("load merge keeps the in-memory state for a duplicate id", () => {
+  // A resume/retry can update a row while the disk read is in flight; the stale disk copy
+  // must not overwrite it.
+  const inMemory = draft({ item_id: "same", status: "running" });
+  const fromDisk = draft({ item_id: "same", status: "queued" });
+  const merged = mergeLoadedDrafts([inMemory], [fromDisk]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].status, "running");
 });
 
 // ---------------------------------------------------------------------------------------------

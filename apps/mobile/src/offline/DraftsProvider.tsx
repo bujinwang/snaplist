@@ -38,11 +38,7 @@ import { track } from "../lib/analytics";
 import { DraftItem, ItemAttributes, ReasonCode } from "../lib/types";
 import { hasApi } from "../lib/env";
 import { api, uploadSource } from "../lib/api";
-import {
-  ApiError,
-  type AssetPackResponse,
-  type JobResponse,
-} from "../lib/apiCore";
+import { ApiError, type JobResponse } from "../lib/apiCore";
 import { prepareCapturedPhoto, removeCapturedPhoto } from "../lib/capturePhoto";
 import {
   capColors,
@@ -50,12 +46,16 @@ import {
   errorMessage,
   idempotencyKeyFor,
   eventItemId,
+  fetchAssetPackWithRetry,
   jobLatencyMs,
   liveLatenciesForJob,
+  mergeLoadedDrafts,
   nextLiveStep,
   reconcileCreate,
   retryDraft,
+  shouldResumeOnReconnect,
   withCreateFailure,
+  withItemFetchPending,
   withJobDone,
   withJobFailed,
   withJobRunning,
@@ -64,6 +64,13 @@ import {
   withUploadFailure,
   withUploadSuccess,
 } from "../lib/liveFlow";
+import {
+  paywallUpgradeMode,
+  quotaFromErrorDetails,
+  quotaFromUsage,
+  type QuotaInfo,
+} from "../lib/quota";
+import { onModelFailureMessage } from "../lib/onModel";
 import { useAuth } from "../auth/AuthProvider";
 
 // NOTE: in live mode this MUST come from GET /v1/usage (CONTRACTS §8) — never a
@@ -80,6 +87,12 @@ interface DraftsState {
   items: DraftItem[];
   isPro: boolean;
   online: boolean;
+  /**
+   * The caller's own plan and ceiling, read from `GET /v1/usage` (live) or the mock limit.
+   * Paywall copy renders these numbers instead of a hardcoded "3 free items"; null means the
+   * server has not answered yet and the copy must stay neutral.
+   */
+  quota: QuotaInfo | null;
   /** When true, the NEXT attribute PATCH fails (rollback demo, E6-T3). */
   simulatePatchFailure: boolean;
   /**
@@ -130,6 +143,16 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
   const auth = useAuth();
   const [items, setItemsState] = useState<DraftItem[]>([]);
   const [isPro, setIsPro] = useState(false);
+  const [quota, setQuota] = useState<QuotaInfo | null>(() =>
+    hasApi
+      ? null
+      : {
+          plan: "free",
+          limit: MOCK_FREE_TIER_ITEM_LIMIT,
+          used: 0,
+          remaining: MOCK_FREE_TIER_ITEM_LIMIT,
+        },
+  );
   const [online, setOnlineState] = useState(true);
   const [simulatePatchFailure, setSimulatePatchFailureState] = useState(false);
 
@@ -269,6 +292,10 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
         } catch (err) {
           if (err instanceof ApiError && err.isQuotaExceeded) {
             // The photo is kept: the paywall interacts with drafts, never with the camera.
+            // The 402's own `{plan, limit, used}` is the seller's real ceiling — keep it so the
+            // paywall cannot fall back to the free-tier story (CONTRACTS §8).
+            const serverQuota = quotaFromErrorDetails(err.details);
+            if (serverQuota) setQuota(serverQuota);
             updateItem(itemId, (it) => withQuotaBlock(it));
             return "quota";
           }
@@ -366,20 +393,20 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
         }
 
         if (job.state === "done") {
-          let pack: AssetPackResponse;
-          try {
-            pack = await api.getItem(serverItemId);
-          } catch (err) {
-            updateItem(itemId, (it) => withJobFailed(it, "internal", errorMessage(err)));
+          // A transient AssetPack GET must not become a terminal failure: Retry would classify
+          // it as a dead job and mint a NEW item, spending a second quota unit for one garment.
+          // Retry a few times; if it still fails, leave the draft resumable (job is `done`), so
+          // the mount/reconnect resume re-fetches instead of re-creating.
+          const fetched = await fetchAssetPackWithRetry({
+            client: api,
+            itemId: serverItemId,
+            isOnline: () => onlineRef.current,
+          });
+          if (!fetched.ok) {
+            updateItem(itemId, (it) => withItemFetchPending(it, fetched.message));
             return;
           }
-          const attributes = pack.attributes;
-          if (!attributes) {
-            updateItem(itemId, (it) =>
-              withJobFailed(it, "internal", "The job finished without attributes."),
-            );
-            return;
-          }
+          const attributes = fetched.attributes;
           const latency = jobLatencyMs(job);
           // E6-T4 emission duty: the live pipeline must measure the CLIENT interval too.
           // `job_latency_ms` above is server-side; `prettify_latency_ms` / `attrs_latency_ms`
@@ -537,6 +564,14 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
       if (!isPro && completedCount >= MOCK_FREE_TIER_ITEM_LIMIT) {
         // Hard wall interacts with the draft, NOT the camera: the photo is saved.
+        // Publish the mock plan's real numbers as data; the paywall renders these instead of
+        // a hardcoded "3 free items" string (CONTRACTS §8 — clients never own the limit).
+        setQuota({
+          plan: "free",
+          limit: MOCK_FREE_TIER_ITEM_LIMIT,
+          used: completedCount,
+          remaining: Math.max(0, MOCK_FREE_TIER_ITEM_LIMIT - completedCount),
+        });
         const item = createDraftItem(mode, batchIndex, id, seed);
         item.blocked_by_quota = true;
         commit([item, ...itemsRef.current]);
@@ -615,6 +650,53 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
   const requestOnModel = useCallback(
     async (itemId: string, modelCard: string): Promise<void> => {
+      if (hasApi) {
+        // LIVE: call the real route. It is 501 (not implemented) for Pro and 402
+        // (plan_required) for everyone else today; either way the honest answer is "not
+        // available yet" — NOT a simulated `ready` with a `mock://` URL.
+        const draft = itemsRef.current.find((it) => it.item_id === itemId);
+        if (!draft) return;
+        const serverItemId = draft.server_item_id;
+        if (!serverItemId) {
+          updateItem(itemId, (it) => ({
+            ...it,
+            on_model_state: "not_requested",
+            on_model_error:
+              "This item has not reached the server yet. Wait for it to finish processing, then try again.",
+          }));
+          return;
+        }
+        updateItem(itemId, (it) => ({
+          ...it,
+          on_model_state: "rendering",
+          vton_status: "running",
+          on_model_error: undefined,
+        }));
+        try {
+          await api.requestOnModel(serverItemId);
+          // A 2xx means the server accepted the enqueue. Keep the slot as rendering; there is
+          // no polling route in this client yet, so it never claims a render that does not exist.
+          updateItem(itemId, (it) => ({
+            ...it,
+            on_model_state: "rendering",
+            vton_status: "running",
+            on_model_error: undefined,
+          }));
+        } catch (err) {
+          updateItem(itemId, (it) => ({
+            ...it,
+            on_model_state: "not_requested",
+            // Not `failed`: that would render the §6 vton_rejected copy, which is the wrong
+            // story for "the feature is not available yet".
+            vton_status: "queued",
+            vton_reason_code: undefined,
+            on_model_error: onModelFailureMessage(err),
+          }));
+        }
+        return;
+      }
+
+      // MOCK (unchanged): simulate a render, including its deterministic failure.
       updateItem(itemId, (it) => ({
         ...it,
         on_model_state: "rendering",
@@ -641,26 +723,29 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
   );
 
   const upgradeToPro = useCallback((variant: "a" | "b" | "c"): void => {
+    const upgrade = paywallUpgradeMode(hasApi);
+    if (!upgrade.upgradeEnabled) {
+      // LIVE: there is no checkout and no server subscription yet. Granting Pro locally would
+      // hand out a plan the account does not have (and hide the next real 402). Do nothing.
+      return;
+    }
     setIsPro(true);
     // `subscription_started` is written server-side from the Stripe webhook in live mode; the
     // client must not emit it. Mock mode still demonstrates the funnel event.
-    if (!hasApi) {
-      track("subscription_started", {
-        plan: "pro",
-        paywall_variant: variant,
-        amount_cents: 4900,
-        currency: "usd",
-      });
-    }
-    // A successful upgrade clears any quota-blocked drafts so they can process.
+    track("subscription_started", {
+      plan: "pro",
+      paywall_variant: variant,
+      amount_cents: 4900,
+      currency: "usd",
+    });
+    // A successful (mock) upgrade clears any quota-blocked drafts so they can process.
     itemsRef.current
       .filter((it) => it.blocked_by_quota)
       .forEach((it) => {
         updateItem(it.item_id, (d) => ({ ...d, blocked_by_quota: false }));
-        if (hasApi) void runLivePipeline(it.item_id);
-        else void runMockPipeline(it.item_id);
+        void runMockPipeline(it.item_id);
       });
-  }, [runLivePipeline, runMockPipeline, updateItem]);
+  }, [runMockPipeline, updateItem]);
 
   const toggleSimulatePatchFailure = useCallback((): void => {
     const next = !simulatePatchFailureRef.current;
@@ -673,12 +758,10 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
       onlineRef.current = next;
       setOnlineState(next);
       if (next) {
-        // Reconnect: resume anything left in queued/running and retry failures.
+        // Reconnect: live mode skips terminal `failed` jobs (`nextLiveStep` -> "none"); mock
+        // mode keeps retrying its simulated failures.
         itemsRef.current.forEach((it) => {
-          if (it.blocked_by_quota) return;
-          if (it.status !== "queued" && it.status !== "running" && it.status !== "failed") {
-            return;
-          }
+          if (!shouldResumeOnReconnect(it, hasApi)) return;
           if (hasApi) void runLivePipeline(it.item_id);
           else void runMockPipeline(it.item_id);
         });
@@ -710,7 +793,12 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     void (async () => {
       try {
         const usage = await api.getUsage();
-        if (active) setIsPro(usage.plan === "pro");
+        if (active) {
+          setIsPro(usage.plan === "pro");
+          // The seller's own ceiling, not a constant: a Starter/Pro account reads its own
+          // `items_included` / `items_used` (CONTRACTS §8).
+          setQuota(quotaFromUsage(usage));
+        }
       } catch {
         // Leave the default (Free) and let the queue proceed.
       }
@@ -733,8 +821,12 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     void (async () => {
       const loaded = await loadDraftItems();
       if (!active) return;
-      commit(loaded);
-      // Resume any job interrupted by a force-quit (never lose a photo).
+      // A capture can commit while the disk read is in flight. Overwriting with `loaded` would
+      // drop that draft (the photo bytes survive, the row pointing at them does not), so merge
+      // by `item_id` and keep anything the seller captured during the load.
+      commit(mergeLoadedDrafts(itemsRef.current, loaded));
+      // Resume any job interrupted by a force-quit (never lose a photo). Only the persisted
+      // rows are resumed; a capture committed above already started its own pipeline.
       loaded.forEach((it) => {
         if (it.blocked_by_quota) return;
         if (hasApi) {
@@ -754,6 +846,7 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     items,
     isPro,
     online,
+    quota,
     simulatePatchFailure,
     capture,
     retry,

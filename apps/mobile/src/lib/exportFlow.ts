@@ -23,6 +23,8 @@ import {
   type MarketplaceWire,
   type PaywallVariantWire,
 } from "./apiCore";
+import { deliveryNotSavedMessage, type CsvDelivery } from "./delivery";
+import { quotaFromErrorDetails, type QuotaInfo } from "./quota";
 
 /** The file the export produced, with everything the `export_delivered` event needs. */
 export interface DeliveredExport {
@@ -160,7 +162,20 @@ export interface ExportEventSink {
 
 export type LiveExportResult =
   | { ok: true; delivered: DeliveredExport }
-  | { ok: false; message: string; quotaExceeded: boolean };
+  | {
+      ok: false;
+      message: string;
+      quotaExceeded: boolean;
+      /**
+       * The server DID produce a file, but handing it to the seller did not complete (share
+       * dismissed / clipboard refused). The CSV may still be shown, but no `export_delivered`
+       * was emitted.
+       */
+      fileProduced?: DeliveredExport;
+      cancelled?: boolean;
+      /** The 402's own `plan` / `limit` / `used`, when it carried them. */
+      quota?: QuotaInfo | null;
+    };
 
 /** Only the one client method this flow needs, so a test can pass a plain object. */
 export type ExportClient = Pick<ApiClient, "createExport">;
@@ -172,9 +187,12 @@ export type ExportClient = Pick<ApiClient, "createExport">;
  *   1. `export_clicked` fires FIRST, before the request — it records the attempt, and the
  *      unmatched-click gap is the export-failure rate. A click that never reaches the server
  *      still counts as an attempt.
- *   2. `export_delivered` fires ONLY after a non-empty file came back. Every failure path
- *      (rejected request, 200 with an empty CSV) returns `ok: false` and emits nothing more.
+ *   2. `export_delivered` fires ONLY after a non-empty file came back **and** `delivery`
+ *      resolved as `delivered`. A server JSON body is not a file the seller can take: a
+ *      dismissed share sheet or a refused clipboard write emits `export_clicked` alone, which
+ *      is exactly the failure the event pair exists to expose.
  *
+ * `delivery` is injected so the native share sheet / web clipboard is replaceable in tests.
  * `now` is injectable so a test can pin latencies; the default is the wall clock.
  */
 export async function runLiveExport(params: {
@@ -182,9 +200,10 @@ export async function runLiveExport(params: {
   itemId: string;
   marketplace: MarketplaceWire;
   sink: ExportEventSink;
+  delivery: CsvDelivery;
   now?: () => number;
 }): Promise<LiveExportResult> {
-  const { client, itemId, marketplace, sink } = params;
+  const { client, itemId, marketplace, sink, delivery } = params;
   const now = params.now ?? (() => Date.now());
   const start = now();
 
@@ -207,6 +226,7 @@ export async function runLiveExport(params: {
       ok: false,
       message: describeExportFailure(error),
       quotaExceeded: error instanceof ApiError && error.isQuotaExceeded,
+      quota: error instanceof ApiError ? quotaFromErrorDetails(error.details) : null,
     };
   }
 
@@ -216,6 +236,21 @@ export async function runLiveExport(params: {
   }
 
   const file = outcome.delivered;
+  const handedOver = await delivery.deliver({
+    csv: file.csv,
+    title: `SnapList ${marketplace} CSV`,
+  });
+  if (handedOver.status !== "delivered") {
+    // The file exists server-side but the seller does not have it. No `export_delivered`.
+    return {
+      ok: false,
+      message: handedOver.message ?? deliveryNotSavedMessage(handedOver.status),
+      quotaExceeded: false,
+      fileProduced: file,
+      cancelled: handedOver.status === "cancelled",
+    };
+  }
+
   sink.delivered({
     item_id: itemId,
     marketplace,

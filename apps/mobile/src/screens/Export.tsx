@@ -18,8 +18,10 @@
  *
  * Events (docs/CONTRACTS.md §7 — "attempt is not success"):
  *   - `export_clicked` (`export_latency_ms`) fires when the seller asks, before any request.
- *   - `export_delivered` (`bytes`, `delivery_latency_ms`) fires ONLY when a file was produced.
- *     A failed export emits no `export_delivered`; that gap is the export-failure rate.
+ *   - `export_delivered` (`bytes`, `delivery_latency_ms`) fires ONLY when the seller actually
+ *     HAS the file: the share sheet resolved as shared, or the web clipboard write succeeded.
+ *     A server JSON body alone is not delivered — a dismissed share or a visible CSV on screen
+ *     has not given the seller anything to upload. That gap is the export-failure rate.
  * The free-tier wall emits `paywall_impression` with `trigger: export_limit`.
  */
 
@@ -43,6 +45,8 @@ import {
   toMarketplaceWire,
   type ExportEventSink,
 } from "../lib/exportFlow";
+import { createCsvDelivery } from "../lib/nativeDelivery";
+import type { QuotaInfo } from "../lib/quota";
 import { MarketplaceId, track } from "../lib/analytics";
 
 const MARKETPLACES: ReadonlyArray<{
@@ -96,6 +100,10 @@ export function ExportScreen(): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [liveFailure, setLiveFailure] = useState<string | null>(null);
   const [delivered, setDelivered] = useState<DeliveredView | null>(null);
+  /** The 402's own plan/limit/used, so the wall shows this seller's ceiling. */
+  const [quotaWallInfo, setQuotaWallInfo] = useState<QuotaInfo | null>(null);
+  /** The real platform hand-off (share sheet / clipboard), injected into `runLiveExport`. */
+  const delivery = useMemo(() => createCsvDelivery(), []);
 
   const selectedItem =
     reviewable.find((it) => it.item_id === selectedItemId) ?? reviewable[0] ?? null;
@@ -125,6 +133,7 @@ export function ExportScreen(): JSX.Element {
     setCopied(false);
     setLiveFailure(null);
     setDelivered(null);
+    setQuotaWallInfo(null);
     setBusy(true);
 
     const sink: ExportEventSink = {
@@ -138,10 +147,27 @@ export function ExportScreen(): JSX.Element {
         itemId: serverItemId,
         marketplace: toMarketplaceWire(marketplace),
         sink,
+        delivery,
       });
       if (!result.ok) {
-        // No file: `export_clicked` stands alone. Do NOT emit `export_delivered`.
-        if (result.quotaExceeded) setShowLimitWall(true);
+        // No delivery: `export_clicked` stands alone; `export_delivered` was not emitted.
+        if (result.quotaExceeded) {
+          setQuotaWallInfo(result.quota ?? null);
+          setShowLimitWall(true);
+        }
+        // The server may still have produced a file; show its CSV so the seller can read it,
+        // but `copied` stays false and the copy says the hand-off did not complete.
+        if (result.fileProduced) {
+          const file = result.fileProduced;
+          setDelivered({
+            csv: file.csv,
+            bytes: file.bytes,
+            rowCount: file.row_count,
+            requiresManualColumns: file.requires_manual_columns,
+            refusedCount: file.refused.length,
+            warnings: file.warnings,
+          });
+        }
         setLiveFailure(result.message);
         return;
       }
@@ -154,6 +180,7 @@ export function ExportScreen(): JSX.Element {
         refusedCount: file.refused.length,
         warnings: file.warnings,
       });
+      // Only now did the seller actually receive the file (share resolved / clipboard wrote).
       setCopied(true);
     } finally {
       setBusy(false);
@@ -164,6 +191,13 @@ export function ExportScreen(): JSX.Element {
   const handleMockExport = async (): Promise<void> => {
     if (!selectedItem) return;
     if (!drafts.isPro && exportCount >= MOCK_EXPORT_LIMIT) {
+      // Publish the mock cap as data instead of hardcoding it in the wall copy.
+      setQuotaWallInfo({
+        plan: "free",
+        limit: MOCK_EXPORT_LIMIT,
+        used: exportCount,
+        remaining: 0,
+      });
       setShowLimitWall(true);
       return;
     }
@@ -207,6 +241,7 @@ export function ExportScreen(): JSX.Element {
       {showLimitWall ? (
         <PaywallCard
           trigger="export_limit"
+          quota={quotaWallInfo ?? drafts.quota}
           onUpgrade={drafts.upgradeToPro}
           onDismiss={() => setShowLimitWall(false)}
         />
@@ -279,7 +314,11 @@ export function ExportScreen(): JSX.Element {
 
           {/* CSV preview (live: the server's file once delivered) */}
           <Text style={styles.sectionTitle}>
-            {delivered ? "Exported CSV" : "CSV preview"}
+            {delivered
+              ? copied
+                ? "Exported CSV"
+                : "CSV from the server"
+              : "CSV preview"}
           </Text>
           <ScrollView style={styles.csvBox} horizontal>
             <Text style={styles.csv}>{shownCsv || "(no item selected)"}</Text>
@@ -298,14 +337,14 @@ export function ExportScreen(): JSX.Element {
               {busy
                 ? "Exporting…"
                 : copied
-                  ? "Copied! Export again"
+                  ? "Shared / copied. Export again"
                   : "Copy / share CSV"}
             </Text>
           </Pressable>
 
           {liveFailure ? <Text style={styles.failure}>{liveFailure}</Text> : null}
 
-          {delivered ? (
+          {delivered && copied ? (
             <Text style={styles.copied}>
               {`Export complete (${delivered.bytes} bytes, ${delivered.rowCount} ${
                 delivered.rowCount === 1 ? "row" : "rows"
@@ -324,10 +363,10 @@ export function ExportScreen(): JSX.Element {
             </Text>
           ) : null}
 
-          {!delivered && copied ? (
+          {!hasApi && copied ? (
             <Text style={styles.copied}>
-              Mock write complete ({csvBytes(shownCsv)} bytes). Real clipboard/share is
-              deferred (no expo-sharing; see HANDOFF-mobile.md).
+              Mock write complete ({csvBytes(shownCsv)} bytes). No real file is written in
+              mock mode; live mode uses the OS share sheet / clipboard.
             </Text>
           ) : null}
         </ScrollView>
