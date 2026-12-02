@@ -138,7 +138,23 @@ export type CaptureMode = "single" | "batch";
  * processed — the paywall interacts with drafts, not the camera (PLAN E6-T5).
  */
 export interface DraftItem {
+  /** Stable local key for every screen. The SERVER id lives in `server_item_id`. */
   item_id: string;
+  /** `POST /v1/items` response; absent until the live create succeeds. */
+  server_item_id?: string;
+  /** `POST /v1/items` response; polled via `GET /v1/jobs/{server_job_id}`. */
+  server_job_id?: string;
+  /**
+   * Client-generated `Idempotency-Key` for `POST /v1/items`. Created with the draft and reused
+   * on every retry so a lost create response recovers the original item (8-200 chars).
+   */
+  idempotency_key: string;
+  /** Local (native file / web data) URI of the captured bytes, staged for upload. */
+  source_uri?: string;
+  /** Progress of the two-step upload: create -> bytes in -> poll. */
+  upload_state?: "pending" | "uploaded" | "failed";
+  /** Last transport/API failure, for the draft row and support. Never a seller-facing code. */
+  last_error?: string;
   capture_mode: CaptureMode;
   batch_index?: number;
   /** Mock "photo": a flat color stands in for the original capture. */

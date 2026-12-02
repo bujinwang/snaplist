@@ -492,6 +492,14 @@ require a migration under commercial pressure — they are one migration line, n
 The enforcement authority for the limit itself is `apps/api/settings.py`; clients read the real
 number from `GET /v1/usage` (`Usage.items_included`) and must never hardcode 3, 100 or 400.
 
+**Paywall variant read path (E8-T4).** The sticky A/B variant (ADR-005 §2) is assigned and stored
+server-side; `GET /v1/paywall/variant` returns it as `{"variant": "a" | "b" | "c"}` so a client
+never derives its own — deriving one client-side is exactly what makes `subscription_started`
+unattributable. This is a v1 addition (its model lives in `apps/api/responses.py`, mirrored in
+`packages/shared/src/schemas.ts`), not a change to the frozen `Usage` model, so
+`CONTRACT_VERSION` does not move. The value is deterministic from the account id and sticky for
+its life: a second read returns the same variant, and the caller has no input that can change it.
+
 ---
 
 ## 9. Version history
