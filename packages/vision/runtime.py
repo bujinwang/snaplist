@@ -131,6 +131,18 @@ def _birefnet_available() -> tuple[bool, str]:
     return birefnet_available()
 
 
+def _sam2_hosted_available() -> tuple[bool, str]:
+    """`(runnable, why-not)` for hosted SAM 2.1. Delegated to `segment.py` for the same reason
+    `_birefnet_available` is: the stage owns "which backends exist", and a second copy of that
+    fact in the policy is how the probe ended up selecting a backend whose every call raises.
+    """
+    try:
+        from packages.vision.segment import sam2_hosted_available
+    except Exception as exc:  # noqa: BLE001 - any import failure means "cannot run"
+        return False, f"packages.vision.segment could not be imported ({type(exc).__name__})"
+    return sam2_hosted_available()
+
+
 def _cheap_backend(
     *, device: str, torch_available: bool, reason: str, notes: list[str]
 ) -> RuntimeInfo:
@@ -181,17 +193,32 @@ def probe() -> RuntimeInfo:
         )
 
     if hosted:
-        return RuntimeInfo(
-            device=device,
-            backend=SegmentBackend.SAM2_HOSTED,
-            torch_available=torch_available,
-            hosted_available=True,
-            reason=(
-                "hosted GPU credentials present (MODAL_TOKEN_ID/MODAL_TOKEN_SECRET): "
-                "SAM 2.1 hosted is the contract primary"
-            ),
-            notes=tuple(notes),
-        )
+        # Credentials are not a backend. This build has no hosted SAM 2.1 implementation —
+        # `segment()` refuses SAM2_HOSTED unconditionally — so selecting it here made every
+        # default-path call fail on any deployment that set MODAL_TOKEN_ID/SECRET for the
+        # worker or CatVTON (the env vars exist for E5-T3/E4-T2, not for this stage). The
+        # rule is now "runnable, not merely credentialed", the same correction rule 3 already
+        # made for BiRefNet: ask whether the backend can actually run, never infer it from a
+        # capability the process merely possesses.
+        runnable, why_not = _sam2_hosted_available()
+        if not runnable:
+            notes.append(
+                "hosted credentials present (MODAL_TOKEN_ID/MODAL_TOKEN_SECRET) but "
+                f"SAM 2.1 hosted is not runnable: {why_not}; using a local backend"
+            )
+            hosted = False
+        else:
+            return RuntimeInfo(
+                device=device,
+                backend=SegmentBackend.SAM2_HOSTED,
+                torch_available=torch_available,
+                hosted_available=True,
+                reason=(
+                    "hosted GPU credentials present (MODAL_TOKEN_ID/MODAL_TOKEN_SECRET): "
+                    "SAM 2.1 hosted is the contract primary"
+                ),
+                notes=tuple(notes),
+            )
 
     if device in ("cuda", "mps"):
         runnable, why_not = _birefnet_available()
