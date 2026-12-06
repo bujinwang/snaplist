@@ -68,7 +68,7 @@ def _parse_signature_header(header: str | None) -> tuple[str, list[str]] | None:
         value = value.strip()
         if key == "t":
             timestamp = value
-        elif key.startswith("v") and value:
+        elif key == "v1" and value:
             signatures.append(value)
     if timestamp is None or not signatures:
         return None
@@ -128,19 +128,25 @@ def _maybe_uuid(value: object) -> UUID | None:
         return None
 
 
-def _resolve_user_id(event_type: str, obj: dict[str, object]) -> UUID | None:
-    """The seller's user id travels on the Stripe object's metadata.
+def _billing_metadata(event_type: str, obj: dict[str, object]) -> dict[str, object]:
+    if event_type == "invoice.paid":
+        # Stripe snapshots subscription metadata on each invoice. Older API versions
+        # put subscription_details at the root instead of under parent.
+        parent = obj.get("parent")
+        details = (parent if isinstance(parent, dict) else obj).get("subscription_details")
+        if isinstance(details, dict) and _metadata(details):
+            return _metadata(details)
+    return _metadata(obj)
 
-    `checkout.session.completed` also carries `client_reference_id` (our checkout sets it to the
-    user id). `invoice.paid` / `customer.subscription.*` may carry an expanded `customer` object
-    whose metadata names the user. This keeps the mapping self-contained: it does not require the
-    E8-T1 checkout round-trip to have already seeded a `subscriptions` row.
-    """
-    if event_type == "checkout.session.completed":
+
+def _resolve_user_id(
+    event_type: str, obj: dict[str, object], metadata: dict[str, object]
+) -> UUID | None:
+    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
         user_id = _maybe_uuid(obj.get("client_reference_id"))
         if user_id is not None:
             return user_id
-    user_id = _maybe_uuid(_metadata(obj).get("user_id"))
+    user_id = _maybe_uuid(metadata.get("user_id"))
     if user_id is not None:
         return user_id
     customer = obj.get("customer")
@@ -149,27 +155,21 @@ def _resolve_user_id(event_type: str, obj: dict[str, object]) -> UUID | None:
     return None
 
 
-def _resolve_plan(event_type: str, obj: dict[str, object]) -> PlanTier | None:
-    """The target plan for a grant event, or `FREE` for a cancellation.
-
-    The plan is read from `metadata.plan` (set by our checkout / on the subscription). We never
-    guess a plan from a price id here — absent metadata means "do not grant".
-    """
+def _resolve_plan(
+    event_type: str, obj: dict[str, object], metadata: dict[str, object]
+) -> PlanTier | None:
     if event_type == "customer.subscription.deleted":
         return PlanTier.FREE
-    plan = _metadata(obj).get("plan")
-    if plan == "starter" or plan == "pro":
-        return PlanTier(plan)
-    return None
-
-
-def _processed_event_ids(request: Request) -> set[str]:
-    """Per-process replay guard, stored on `app.state` so it resets with each test app."""
-    store = getattr(request.app.state, "_webhook_processed_ids", None)
-    if store is None:
-        store = set()
-        request.app.state._webhook_processed_ids = store
-    return store
+    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
+        if obj.get("mode") != "subscription" or obj.get("payment_status") != "paid":
+            return None
+    elif event_type == "customer.subscription.updated":
+        if obj.get("status") != "active":
+            return None
+    elif event_type != "invoice.paid":
+        return None
+    plan = metadata.get("plan")
+    return PlanTier(plan) if plan in ("starter", "pro") else None
 
 
 def ensure_blocked_md() -> None:
@@ -196,32 +196,12 @@ def ensure_blocked_md() -> None:
 
 
 _BLOCKED_BODY = """\
-# BLOCKED — E8 Stripe webhook acceptance
+# Stripe webhook acceptance
 
 {marker}
 
-**Status: BLOCKED.** The E8-T2 Stripe webhook receiver (`apps/api/routers/webhooks.py`) is
-implemented and registered at `POST /v1/webhooks/stripe`, but real end-to-end acceptance
-**requires Stripe API keys** (`STRIPE_WEBHOOK_SECRET`, and `STRIPE_SECRET` for E8-T1 checkout)
-that are **not present** in this environment.
-
-Until those keys exist:
-
-* `POST /v1/webhooks/stripe` returns **503** (`error.details.missing_credential =
-  "stripe_webhook_secret"`) and performs **no** side effects.
-* The route never fakes a successful webhook and never upgrades a plan without a verified
-  signature. A missing/forged signature returns **400**, not 200.
-* `POST /v1/checkout` (E8-T1) returns **501** for the same reason.
-
-## How to unblock
-
-1. `export STRIPE_WEBHOOK_SECRET=whsec_...` (and `STRIPE_SECRET=sk_...` for checkout).
-2. Point Stripe's webhook at the deployed `/v1/webhooks/stripe` and use the CLI signing secret.
-3. Run `python -m pytest apps/api/tests/test_webhooks.py -q` — it signs events locally with a
-   known test secret (no live Stripe call) and asserts signature verification, idempotent replay,
-   and plan updates.
-
-Do **not** remove this block by faking a webhook response: the 503 is the honest state.
+Configure STRIPE_WEBHOOK_SECRET for this endpoint. See docs/RUNBOOK.md section 3 for Stripe
+sandbox setup and checkout acceptance.
 """
 
 
@@ -260,30 +240,23 @@ async def stripe_webhook(request: Request) -> JSONResponse:
         ) from exc
 
     event_id = str(event["id"])
-    store = _processed_event_ids(request)
-    if event_id in store:
-        # Replay: already applied. Answer 200 without re-applying the side effect.
-        return JSONResponse(status_code=200, content={"received": True, "replayed": True})
-
     event_type = str(event["type"])
     data = event.get("data")
     obj = data.get("object") if isinstance(data, dict) else {}
     if not isinstance(obj, dict):
         obj = {}
 
-    user_id = _resolve_user_id(event_type, obj)
-    if user_id is None:
-        store.add(event_id)
-        return JSONResponse(status_code=200, content={"received": True, "unattributed": True})
-
-    plan = _resolve_plan(event_type, obj)
-    if plan is None:
-        store.add(event_id)
-        return JSONResponse(status_code=200, content={"received": True, "no_plan": True})
-
+    metadata = _billing_metadata(event_type, obj)
+    user_id = _resolve_user_id(event_type, obj, metadata)
+    plan = _resolve_plan(event_type, obj, metadata)
     repository = web.repository_of(request)
-    repository.set_plan(user_id, plan)
-    # Sticky server-assigned paywall variant (E8-T4), so subscription_started has a variant.
-    repository.assign_paywall_variant(user_id)
-    store.add(event_id)
-    return JSONResponse(status_code=200, content={"received": True, "plan": plan.value})
+    with repository.transaction():
+        if not repository.claim_stripe_event(event_id):
+            return JSONResponse(content={"received": True, "replayed": True})
+        if user_id is None:
+            return JSONResponse(content={"received": True, "unattributed": True})
+        if plan is None:
+            return JSONResponse(content={"received": True, "no_plan": True})
+        repository.set_plan(user_id, plan)
+        repository.assign_paywall_variant(user_id)
+    return JSONResponse(content={"received": True, "plan": plan.value})

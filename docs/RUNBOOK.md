@@ -89,28 +89,27 @@ supabase db reset              # applies infra/migrations/*.sql
 E8-T3 (quota ledger), and every `curl` acceptance in PLAN.md. `/health` and `/readyz` work
 without it; nothing that touches data does.
 
-## 3. Stripe — `STRIPE_SECRET`, `STRIPE_WEBHOOK_SECRET`
+## 3. Stripe Checkout and subscription webhooks
 
-**Where to get it**
+For PostgreSQL deployments, apply `infra/migrations/0005_stripe_webhook_receipts.sql`
+before deploying this version of the billing service. SQLite creates the receipt table on startup.
 
-1. <https://dashboard.stripe.com/test/apikeys> → copy the **test mode** secret key (`sk_test_…`).
-   Never paste a live key into a dev `.env`.
-2. Install the Stripe CLI and forward webhooks locally:
-   ```bash
-   brew install stripe/stripe-cli/stripe
-   stripe login
-   stripe listen --forward-to localhost:8000/v1/billing/webhook
-   # prints: whsec_…   -> that is STRIPE_WEBHOOK_SECRET (a new one per `stripe listen` session)
-   ```
-3. Create the two prices in test mode and record their ids in `apps/api/routers/billing.py`
-   config (E8-T1): Starter $19/100 items, Pro $49/400 items + on-model.
-4. Test the four events by hand with `stripe trigger`:
-   `checkout.session.completed`, `invoice.paid`, `customer.subscription.updated`,
-   `customer.subscription.deleted`.
-
-**Unblocks:** E8-T1 (checkout session), E8-T2 (webhook + idempotency), E7-T5 (the checkout link
-on the landing page). E8-T3 (quota metering) can be built and tested **without** Stripe by
-writing `subscriptions` rows directly — do that first so a missing key does not stall the epic.
+1. Set `STRIPE_SECRET` to the Stripe sandbox secret key for development. Configure
+   monthly recurring prices for Starter ($19) and Pro ($49) in the same Stripe account and
+   mode. Put their IDs in `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO`.
+2. Set `STRIPE_CHECKOUT_SUCCESS_URL` and `STRIPE_CHECKOUT_CANCEL_URL` to the exact
+   merchant-owned return URLs the client will send. The success URL can include Stripe's
+   literal `{CHECKOUT_SESSION_ID}` placeholder.
+3. Run `stripe listen --forward-to localhost:8000/v1/webhooks/stripe` and configure
+   `STRIPE_WEBHOOK_SECRET` with its signing secret. For a deployed endpoint, use the signing
+   secret for that endpoint. Restart the API after changing configuration.
+4. Send an authenticated `POST /v1/checkout` with `plan` set to `starter` or `pro`,
+   plus the two return URLs. Clients can send an `Idempotency-Key` per purchase attempt
+   and reuse it when retrying the same request. Open the returned `checkout_url` and complete
+   a test payment. Verify the seller's plan with `GET /v1/usage` after webhook delivery.
+5. Exercise cancellation in Stripe's sandbox and verify the seller's plan returns to Free
+   after `customer.subscription.deleted`. Closing or abandoning the checkout page leaves
+   the seller's existing plan in place.
 
 ## 4. FASHN — `FASHN_API_KEY`
 
