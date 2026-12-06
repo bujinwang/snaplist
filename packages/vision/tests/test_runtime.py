@@ -91,11 +91,32 @@ def test_probe_performs_no_network_calls(monkeypatch: pytest.MonkeyPatch) -> Non
 # ------------------------------------------------------------------ policy branches
 
 
-def test_hosted_credentials_select_sam2_hosted_even_on_cpu(
+def test_hosted_credentials_do_not_select_an_unimplemented_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Credentials are not a backend.
+
+    This build has no hosted SAM 2.1 implementation (`segment()` refuses it), so selecting it
+    from `MODAL_TOKEN_ID/SECRET` alone made the default path fail on every deployment that set
+    those vars for the worker. The probe now asks the stage whether the backend is runnable.
+    """
     _force_torch(monkeypatch, present=True, device="cpu")
     _force_hosted(monkeypatch, present=True)
+    _force_birefnet(monkeypatch, runnable=False)
+    info = probe()
+    assert info.backend is not SegmentBackend.SAM2_HOSTED
+    assert info.backend is SegmentBackend.U2NET
+    assert info.hosted_available is False
+    assert any("not runnable" in n for n in info.notes), info.notes
+
+
+def test_hosted_is_selected_when_the_stage_reports_it_runnable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The policy is preserved for a future implementation: runnable hosted wins on rule 2."""
+    _force_torch(monkeypatch, present=True, device="cpu")
+    _force_hosted(monkeypatch, present=True)
+    monkeypatch.setattr(runtime, "_sam2_hosted_available", lambda: (True, ""))
     info = probe()
     assert info.backend is SegmentBackend.SAM2_HOSTED
     assert info.hosted_available is True
