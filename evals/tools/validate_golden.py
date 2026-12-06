@@ -105,7 +105,10 @@ class Report:
                     "Mask provenance is NOT verified by this tool (see the reported three-tier "
                     "mask_source tally: hand-drawn / AI-assisted point-reviewed / "
                     "machine-made); the E0-T1 / ADR-010 mask requirement is UNVERIFIED and "
-                    "make golden exit 0 is NOT a golden-set DoD verdict."
+                    "make golden exit 0 is NOT a golden-set DoD verdict. A `synthetic:*` "
+                    "photo_source marks an AI-generated stand-in and is disclosed in every "
+                    "metric report; an unlabelled photo is treated as real, as the manifest "
+                    "labels only the synthetic exceptions."
                 )
             else:
                 lines.append(
