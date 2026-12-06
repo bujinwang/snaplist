@@ -202,14 +202,50 @@ def test_evidence_with_both_bases_uses_the_model_score() -> None:
     assert attrs.confidence["material"] == pytest.approx(0.90)
 
 
-def test_confidence_defaults_to_zero_not_a_guess() -> None:
+def test_empty_confidence_map_raises_all_below_floor() -> None:
+    """Pinned regression: `confidence={}` means every field scores 0.0, so none can publish.
+
+    This used to return normally with every field in `needs_review`, which let the pipeline
+    store the record, mark the job `done`, and the eval collector count it as a measured
+    prediction. CONTRACTS §4 calls that case `low_confidence`, so it must raise.
+    """
     doc = json.loads(_fixture("attrs_hallucinated_brand.json"))
     doc["attributes"]["confidence"] = {}
-    complete, _ = _once(json.dumps(doc))
-    attrs = extract_from_response(complete, model_version=MODEL_VERSION).attributes
-    assert all(score == 0.0 for score in attrs.confidence.values())
-    assert set(_TRACKED_FIELDS) <= set(attrs.needs_review)
-    assert all(score < CONFIDENCE_FLOOR for score in attrs.confidence.values())
+    complete, calls = _once(json.dumps(doc))
+    with pytest.raises(AttributeExtractionFailed) as exc:
+        extract_from_response(complete, model_version=MODEL_VERSION)
+    assert "all fields fell below the publish floor" in str(exc.value)
+    assert exc.value.reason_code == "low_confidence"
+    assert exc.value.attempts == 1
+    assert len(calls) == 1, "confidence is not a schema error; no repair retry"
+
+
+def test_all_fields_below_the_floor_raises_low_confidence() -> None:
+    """Every score present but sub-threshold is still not a usable extraction."""
+    doc = json.loads(_fixture("attrs_valid.json"))
+    doc["attributes"]["confidence"] = {
+        field: 0.25 for field in _TRACKED_FIELDS
+    }
+    complete, calls = _once(json.dumps(doc))
+    with pytest.raises(AttributeExtractionFailed) as exc:
+        extract_from_response(complete, model_version=MODEL_VERSION)
+    assert "all fields fell below the publish floor" in str(exc.value)
+    assert exc.value.reason_code == "low_confidence"
+    assert len(calls) == 1
+
+
+def test_one_confident_field_still_returns_normally() -> None:
+    """A partial result is useful: only the low-confidence fields go to `needs_review`."""
+    doc = json.loads(_fixture("attrs_hallucinated_brand.json"))
+    doc["attributes"]["confidence"] = {"category": 0.93}
+    complete, calls = _once(json.dumps(doc))
+    outcome = extract_from_response(complete, model_version=MODEL_VERSION)
+    assert outcome.attributes.confidence["category"] == pytest.approx(0.93)
+    assert "category" not in outcome.attributes.needs_review
+    assert "pattern" in outcome.attributes.needs_review
+    assert "material" in outcome.attributes.needs_review
+    assert outcome.attempts == 1
+    assert len(calls) == 1
 
 
 def test_extra_key_triggers_repair() -> None:
@@ -317,7 +353,10 @@ def test_blank_content_consumes_the_one_repair_retry() -> None:
         calls += 1
         if calls == 1:
             return "   "  # what DeepSeek JSON mode emits for unparseable output
-        return '{"attributes": {"category": "top", "colors": ["black"]}, "evidence": {}}'
+        return (
+            '{"attributes": {"category": "top", "colors": ["black"], '
+            '"confidence": {"category": 0.9}}, "evidence": {}}'
+        )
 
     outcome = extract_from_response(blank_then_valid, model_version=MODEL_VERSION)
     assert calls == 2
@@ -346,7 +385,10 @@ def test_complete_raising_value_error_still_gets_one_repair() -> None:
         calls += 1
         if calls == 1:
             raise ValueError("provider returned blank content")
-        return '{"attributes": {"category": "dress", "colors": ["red"]}, "evidence": {}}'
+        return (
+            '{"attributes": {"category": "dress", "colors": ["red"], '
+            '"confidence": {"category": 0.9}}, "evidence": {}}'
+        )
 
     outcome = extract_from_response(raises_then_valid, model_version=MODEL_VERSION)
     assert calls == 2
@@ -552,3 +594,75 @@ def test_the_inference_marker_sits_strictly_below_the_publish_gate() -> None:
     assert inference_confidence < CONFIDENCE_FLOOR
     # And the floor itself must not be so low that ordinary scores fall under it.
     assert CONFIDENCE_FLOOR >= 0.5
+
+
+# ------------------------------------------- collector: a failure is not a scored prediction
+
+
+def test_collector_records_a_failed_extraction_as_failed_without_a_prediction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The all-below-floor raise must reach the artifact as `failed`, never as `measured`.
+
+    `evals/tools/collect_attrs.py` already owns the vocabulary: `status="failed"`, the four
+    prediction fields `None`, the exception type and a redacted message. Fabricating values
+    (or reusing the `measured` shape) would feed the accuracy metric a prediction that was
+    never produced. The metric then counts this row as a MISS — not a scored attribute set.
+    """
+    import tempfile
+
+    from evals.metrics import attrs as attrs_metric
+    from evals.tools import collect_attrs
+
+    class AllBelowFloorExtractor:
+        name = "http"
+        last_meta = None
+
+        def extract(self, image: bytes) -> object:
+            raise AttributeExtractionFailed(
+                "all fields fell below the publish floor (0.60)", attempts=1
+            )
+
+    monkeypatch.setattr(
+        "packages.vision.attrs.get_extractor", lambda: AllBelowFloorExtractor()
+    )
+    monkeypatch.setattr(collect_attrs, "load_env", lambda path: (4, []))
+    for name in collect_attrs.REQUIRED_ENV_NAMES:
+        monkeypatch.setenv(name, "fixture-value")
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "photos").mkdir()
+        (root / "photos" / "one.jpg").write_bytes(b"\xff\xd8\xff\xe0fixture")
+        manifest = [
+            {
+                "id": "one",
+                "path": "photos/one.jpg",
+                "category": "top",
+                "colors": ["black"],
+                "pattern": "solid",
+                "material": ["cotton"],
+            }
+        ]
+        manifest_path = root / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        output_path = root / "predictions.json"
+
+        assert collect_attrs.collect(manifest_path, output_path, root / ".env") == 0
+        payload = json.loads(output_path.read_text(encoding="utf-8"))
+
+        assert payload["n_measured"] == 0
+        assert payload["n_failed"] == 1
+        record = payload["entries"][0]
+        assert record["status"] == "failed"
+        assert record["error_type"] == "AttributeExtractionFailed"
+        assert "below the publish floor" in record["error_message"]
+        for field in attrs_metric.FIELDS:
+            assert record[field] is None, (
+                "a failed extraction must not carry a prediction field"
+            )
+
+        rows, _ = attrs_metric.run(output_path, manifest_path)
+        assert rows[0]["status"] == "failed"
+        assert rows[0]["predicted"] == {field: None for field in attrs_metric.FIELDS}
+        assert not any(rows[0]["hits"].values()), "a failure is a miss, not a hit"
