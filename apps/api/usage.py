@@ -115,7 +115,11 @@ def period_for(now: datetime | None = None) -> tuple[datetime, datetime]:
 
 
 class QuotaExceeded(Exception):
-    """Raised inside the enqueue transaction. The router turns this into a 402."""
+    """Raised inside the enqueue transaction. The router turns this into a 402.
+
+    The exception is raised *after* the metric is due, not with it: see
+    `record_free_limit_hit`, which the router calls once this transaction has rolled back.
+    """
 
     def __init__(self, *, plan: PlanTier, limit: int, used: int) -> None:
         super().__init__(f"{plan.value} plan allows {limit} items per month (used {used}).")
@@ -149,6 +153,39 @@ def usage_snapshot(
     )
 
 
+def record_free_limit_hit(
+    repository: Repository,
+    user_id: UUID,
+    *,
+    plan: PlanTier,
+    limit: int,
+    used: int,
+    now: datetime | None = None,
+) -> bool:
+    """Record the paywall-reached metric in its **own** transaction. True if a row was written.
+
+    This deliberately does not run inside the enqueue transaction. `spend_one` raises
+    `QuotaExceeded` to abort that transaction, and a rejection that rolls back the metric that
+    documents it leaves the paywall funnel blind (docs/METRICS.md §3). Callers catch
+    `QuotaExceeded` *after* their `repository.transaction()` block has exited, call this, and
+    then re-raise the 402. Only `FREE` is measured — Starter/Pro have no monthly wall here.
+    """
+    if plan is not PlanTier.FREE:
+        return False
+    with repository.transaction():
+        repository.append_usage_event(
+            UsageEventRecord(
+                user_id=user_id,
+                event=EVENT_FREE_TIER_ITEM_LIMIT,
+                units=1,
+                plan=plan,
+                metadata={"limit": str(limit), "used": str(used)},
+                created_at=now or utcnow(),
+            )
+        )
+    return True
+
+
 def spend_one(
     repository: Repository,
     user_id: UUID,
@@ -162,6 +199,10 @@ def spend_one(
 
     Caller must already be inside `repository.transaction()` together with the item/job
     insert, so either all three rows exist or none do.
+
+    On rejection this writes **nothing** — the raise aborts the caller's transaction, so a
+    metric appended here would be rolled back with it. The router records the hit afterwards,
+    outside the transaction, through `record_free_limit_hit`.
     """
     resolved = limits or limits_from_settings()
     moment = now or utcnow()
@@ -170,19 +211,8 @@ def spend_one(
     limit = plan_ceiling(repository, plan, limits=resolved)
     used = repository.quota_units_used(user_id, start=start, end=end)
     if used >= limit:
-        # The free-limit hit is a metric, not just a rejection: the paywall's whole funnel
-        # depends on knowing how many sellers reach it (docs/METRICS.md §3).
-        if plan is PlanTier.FREE:
-            repository.append_usage_event(
-                UsageEventRecord(
-                    user_id=user_id,
-                    event=EVENT_FREE_TIER_ITEM_LIMIT,
-                    units=1,
-                    plan=plan,
-                    metadata={"limit": str(limit), "used": str(used)},
-                    created_at=moment,
-                )
-            )
+        # No metric row here: this raise rolls the caller's transaction back, including
+        # anything written just before it. `record_free_limit_hit` writes it afterwards.
         raise QuotaExceeded(plan=plan, limit=limit, used=used)
     repository.append_usage_event(
         UsageEventRecord(
