@@ -2397,3 +2397,30 @@ gone.
 **Verified 2026-12-02:** `cd apps/mobile && node --test test/*.test.mjs` → **154 tests, 154 pass,
 0 fail**; `npx tsc --noEmit` → exit 0. Not verified here: a live server round trip, the same
 limitation §22 records.
+
+## 24. Fix — 2026-12-06: exports sign asset keys instead of emitting them
+
+**The defect.** `POST /v1/exports` built its mapper payload with `record.path_for("prettified")`
+and `record.on_model_paths()`. Those return raw `assets.storage_path` **object keys**
+(`items/<user>/<item>/prettified.png`), not URLs. The bucket is private and every other read path
+signs at read time (`GET /v1/items` uses `storage.signed_asset_url(key, base_url=...)`), so a real
+pipeline item produced a CSV whose eBay `PicURL` was not fetchable. `CONTRACTS.md` §2 defines
+`prettified_url` as a signed storage URL.
+
+**The fix.** `apps/api/routers/exports.py` now signs each key with the request's storage backend
+and origin, the same way `GET /v1/items` does (`storage_of(request)` +
+`str(request.base_url).rstrip("/")`). A missing key remains `None` (never signed, never
+fabricated), and an on-model key the backend declines is dropped rather than emitted as null.
+The export response shape is unchanged.
+
+**Why the tests missed it.** `test_exports.py` seeded
+`storage_path="https://example.test/items/1/prettified.png"` — a URL the real writer never
+produces. The fixture now seeds a production-shaped key, and four new tests assert the JSON and
+`text/csv` bodies carry `…/v1/assets/items/<user>/<item>/prettified.png?exp=…&sig=<64-hex>`
+(including every `on_model_urls` entry), and that an item with no prettified asset is refused by
+name (`prettified_url`) with no fabricated or `None` URL in the CSV.
+
+**Verified 2026-12-06:** `ruff` clean; API suite **458 passed / 1 skipped** (SQLite) and
+**701 passed / 4 skipped** with `SNAPLIST_TEST_PG` (both backends). Mutation proof: reverting the
+payload to `record.path_for` / `record.on_model_paths()` made all four new tests fail, then
+restored.
