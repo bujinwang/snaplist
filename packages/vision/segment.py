@@ -440,6 +440,26 @@ def _encode(mask: np.ndarray) -> bytes:
 # --------------------------------------------------------------------------------- stage
 
 
+def sam2_hosted_available() -> tuple[bool, str]:
+    """Can this build run hosted SAM 2.1? `(runnable, why-not)` — and the answer is no.
+
+    The backend is unimplemented: `segment(SAM2_HOSTED)` refuses unconditionally. The env
+    credentials `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` exist for the job worker (E5-T3) and
+    CatVTON (E4-T2); their presence says nothing about whether this stage can run. This
+    function exists so `runtime.probe()` asks the backend instead of inferring it from a
+    capability the process merely possesses — the same correction rule 3 already made for
+    BiRefNet, and the reason `probe()` no longer selects a backend whose every call fails.
+
+    When a hosted implementation lands, this returns `(True, "")` after checking its own
+    deployment signal, and the probe's rule 2 starts working with no change there.
+    """
+    return (
+        False,
+        "this build has no hosted SAM 2.1 implementation (segment() refuses SAM2_HOSTED); "
+        "MODAL_TOKEN_ID/SECRET alone do not make it runnable",
+    )
+
+
 def birefnet_available() -> tuple[bool, str]:
     """Can this build run BiRefNet? `(runnable, why-not)`, and this is the only copy of it.
 
