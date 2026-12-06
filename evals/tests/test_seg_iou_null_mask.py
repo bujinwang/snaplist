@@ -278,6 +278,25 @@ def test_the_report_states_the_denominator_and_lists_the_mask_paths(
     assert "| entries without a mask (not scored) | 2 |" in text
 
 
+def test_the_report_states_the_photo_source_tally(
+    workdir: Path, fake_segment: FakeSegment
+) -> None:
+    """A mean over synthetic photos must say so above the table, not in a footnote."""
+    golden = build_set(workdir, MASKED + UNMASKED)
+    manifest = json.loads((golden / "manifest.json").read_text())
+    manifest[0]["photo_source"] = "synthetic:imagegen"
+    (golden / "manifest.json").write_text(json.dumps(manifest))
+
+    rows, meta = seg_iou.run(golden)
+    text = seg_iou.render(rows, meta, seg_iou.summarise(rows), golden, 0.92)
+
+    assert (
+        "Photo source: n=2: 1 real, 1 synthetic:imagegen — synthetic entries are not "
+        "real-photo evidence." in text
+    )
+    assert [row["photo_source"] for row in rows] == ["synthetic:imagegen", None]
+
+
 # ------------------------------------------------------- the U1 sentence follows the register
 
 
