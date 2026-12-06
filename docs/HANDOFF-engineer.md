@@ -2397,3 +2397,30 @@ gone.
 **Verified 2026-12-02:** `cd apps/mobile && node --test test/*.test.mjs` → **154 tests, 154 pass,
 0 fail**; `npx tsc --noEmit` → exit 0. Not verified here: a live server round trip, the same
 limitation §22 records.
+
+## 24. Correction — 2026-12-06: the free-limit metric now commits, and replay keeps its key
+
+Two confirmed backend defects, fixed on `fix/quota-metric-and-replay`:
+
+1. **The free-tier metric was rolled back with every real rejection.** `usage.spend_one`
+   appended `free_tier_item_limit` and then raised `QuotaExceeded` from inside the create /
+   rerender `repository.transaction()`; the raise rolled the metric back, so the paywall funnel
+   only ever saw rows written by tests that called the primitive outside a transaction. The
+   append now lives in `usage.record_free_limit_hit`, called by both routers **after** the
+   transaction has unwound, in its own transaction, and only for `PlanTier.FREE`. `spend_one`
+   writes nothing on rejection. The primitive test in `test_usage.py` now pins the new split
+   (nothing from the raise, exactly one row from the helper), and a new API-level test drives
+   the real 4th create and a rerender rejection to 402 with one metric row each.
+2. **An idempotent create replay could sign a different upload key.** The replay path re-signed
+   from the current request body, so `image/jpeg` first and no body on retry produced
+   `.../source.jpg` then `.../source` — two keys for one item, with the first object orphaned
+   if the client uploaded to it. On replay the router now reads the item's stored `source`
+   asset and re-signs that exact key; only when no asset exists yet (nothing has been uploaded)
+   does it fall back to the request's content type. A new test uploads nothing but records the
+   source asset, replays the create with no body, and asserts the object path is unchanged.
+
+**Verified 2026-12-06:** `ruff` clean. API suite **456 passed / 1 skipped** (SQLite) and
+**697 passed / 4 skipped** with `SNAPLIST_TEST_PG` (SQLite + Postgres parametrization).
+Mutation proofs: restoring the old rollback behaviour makes the metric test fail
+`assert 0 == 1`; dropping the stored-asset lookup makes the replay test fail
+`.../source == .../source.jpg`. Both restored afterwards.
