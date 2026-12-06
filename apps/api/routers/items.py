@@ -117,16 +117,24 @@ def _base_url(request: Request) -> str:
 
 
 def _upload_url(
-    request: Request, *, user_id: UUID, item_id: UUID, content_type: str | None
+    request: Request,
+    *,
+    user_id: UUID,
+    item_id: UUID,
+    content_type: str | None,
+    source_key: str | None = None,
 ) -> str | None:
     """A signed PUT URL for the original photo, or None when no bucket is configured.
 
     `null` is allowed by the contract (`CreateItemResponse.upload_url`) and is the honest
     answer when the deployment has no storage backend: an invented URL that 404s is worse than
     a client that knows it must ask an operator.
+
+    `source_key` wins over `content_type` when supplied. A replay uses it to sign the object
+    the first response named, so a retry cannot silently move the upload to a second key.
     """
     storage = storage_of(request)
-    key = source_object_key(user_id, item_id, content_type)
+    key = source_key or source_object_key(user_id, item_id, content_type)
     try:
         return storage.signed_upload_url(key, base_url=_base_url(request))
     except StorageError as exc:
@@ -207,17 +215,37 @@ async def create_item(
                     )
                 item_id, job_id = item.id, job.id
     except usage.QuotaExceeded as exc:
+        # The transaction has rolled back, so the metric must be written now — in its own
+        # transaction — or the paywall funnel loses every real rejection.
+        usage.record_free_limit_hit(
+            repository, caller.user_id, plan=exc.plan, limit=exc.limit, used=exc.used
+        )
         raise quota_error(exc) from exc
+
+    # A replay must sign the SAME object the first response named: the client may already be
+    # uploading to it, and a second key would orphan those bytes. The source asset records the
+    # original key once the PUT has landed; before that no upload exists, so the request's
+    # content type is the honest fallback. (The extension is cosmetic either way — the
+    # authoritative type is what the client sends to the upload route.)
+    source_key: str | None = None
+    if replay_of is not None:
+        stored = repository.get_item(item_id, user_id=caller.user_id, include_deleted=True)
+        if stored is not None:
+            source_key = stored.path_for("source")
 
     # Signed **after** the transaction: for Supabase this is an HTTPS round trip, and holding
     # a write lock across the network is how a 200 ms provider hiccup becomes a stalled queue.
     # A replay gets a fresh URL too — the one the first response carried expires in 15 minutes,
-    # and a retry hours later would otherwise be handed a dead link.
+    # and a retry hours later would otherwise be handed a dead link — but for the same key.
     return CreateItemResponse(
         item_id=item_id,
         job_id=job_id,
         upload_url=_upload_url(
-            request, user_id=caller.user_id, item_id=item_id, content_type=content_type
+            request,
+            user_id=caller.user_id,
+            item_id=item_id,
+            content_type=content_type,
+            source_key=source_key,
         ),
     )
 
@@ -387,6 +415,9 @@ def rerender_item(
                     )
                 job_id = job.id
     except usage.QuotaExceeded as exc:
+        usage.record_free_limit_hit(
+            repository, caller.user_id, plan=exc.plan, limit=exc.limit, used=exc.used
+        )
         raise quota_error(exc) from exc
 
     # The state is read, not assumed: an idempotent replay may point at a job that has since

@@ -1051,8 +1051,8 @@ def wrinkle_mask_for(
     if alpha.shape != rgb.shape[:2]:
         raise ValueError(
             f"prettify(): alpha shape {alpha.shape} does not match flat shape {rgb.shape[:2]}"
-            "; rectified flat-lay and alpha must be the same canvas (rectify does not return "
-            "the warped alpha — resize it to the flat-lay before calling prettify)"
+            "; rectified flat-lay and alpha must be the same canvas (pass "
+            "RectifyResult.alpha_flat_png, the alpha warped with the flat-lay)"
         )
     return _build_wrinkle_mask(rgb, alpha, protect=protect)
 
@@ -1364,8 +1364,8 @@ def prettify_sdxl(
     if alpha.shape != rgb.shape[:2]:
         raise ValueError(
             f"prettify(): alpha shape {alpha.shape} does not match flat shape {rgb.shape[:2]}"
-            "; rectified flat-lay and alpha must be the same canvas (rectify does not return "
-            "the warped alpha — resize it to the flat-lay before calling prettify)"
+            "; rectified flat-lay and alpha must be the same canvas (pass "
+            "RectifyResult.alpha_flat_png, the alpha warped with the flat-lay)"
         )
     if not (alpha >= 128).any():
         raise ValueError("prettify(): alpha contains no garment pixels (no_garment)")
@@ -1581,8 +1581,8 @@ def prettify(
     if alpha.shape != rgb.shape[:2]:
         raise ValueError(
             f"prettify(): alpha shape {alpha.shape} does not match flat shape {rgb.shape[:2]}"
-            "; rectified flat-lay and alpha must be the same canvas (rectify does not return "
-            "the warped alpha — resize it to the flat-lay before calling prettify)"
+            "; rectified flat-lay and alpha must be the same canvas (pass "
+            "RectifyResult.alpha_flat_png, the alpha warped with the flat-lay)"
         )
 
     if requested is PrettifyMode.PASS_THROUGH:
