@@ -1728,6 +1728,22 @@ markers in `StageMeta.notes`.
   accessory, far-apart trouser legs) is treated as one convex blob and the quad spans the gap;
   the bbox fallback has the same blind spot. Neither is connectivity-aware.
 
+# Attribute floor fix (2026-12-06) — all fields below floor is `low_confidence`
+
+`AttributeExtractionFailed`'s docstring and CONTRACTS §4 both say "or all fields below floor",
+but `attrs_adapters/base.py` never enforced that half: a schema-valid response with
+`confidence={}` returned a normal `ExtractionOutcome`, the pipeline stored it as `done`, and
+`evals/tools/collect_attrs.py` recorded it as `measured`, so the accuracy metric scored an
+unusable extraction. `extract_from_response` now raises `AttributeExtractionFailed`
+(`reason_code="low_confidence"`, refunded by the pipeline) when NO field reaches
+`CONFIDENCE_FLOOR`. A partial result — at least one confident field — still returns normally,
+which is the intended `needs_review` path. The pipeline mapping was already correct and was not
+changed; the stub's deterministic all-zero output was not changed. The collector already had the
+vocabulary for this: the raise lands in its `status="failed"` branch with the four prediction
+fields `None`, and `evals/metrics/attrs.py` counts it as a MISS rather than scoring fabricated
+attributes. Verified with unit tests only (no live VLM call and provider calls mocked); the real
+provider's confidence distribution is still UNMEASURED.
+
 # Eval-report honesty addendum (2026-12-06)
 
 Four reporting defects found by audit, fixed without changing any fixture or inventing a number:
