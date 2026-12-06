@@ -54,6 +54,9 @@ from pathlib import Path
 
 from evals import UNMEASURED, git_sha
 from evals import mask_provenance as mp
+from evals import photo_provenance as pp
+from packages.vision.runtime import probe
+from packages.vision.types import SegmentBackend
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "evals" / "golden" / "manifest.json"
@@ -247,15 +250,47 @@ def _measure_segmentation() -> tuple[Measurement | None, list[str]]:
         ]
 
     try:
-        from packages.vision.segment import weights_path  # local: keeps import cost off --help
-
-        if not weights_path().is_file():
-            return None, [
-                f"segmentation: UNMEASURED — model weights absent at {weights_path()} "
-                "(run `make fetch-models`)"
-            ]
+        # Ask the backend that `probe()` actually selected whether *it* can run. Checking
+        # only the U²-Net file reported UNMEASURED on a BiRefNet-only machine even though
+        # `segment()` would have run: the wrong artifact was being used as the gate.
+        from packages.vision.segment import birefnet_available, weights_path
     except Exception as exc:  # noqa: BLE001 - any import failure is the same "cannot measure"
         return None, [f"segmentation: UNMEASURED — vision package unavailable ({exc})"]
+
+    try:
+        runtime = probe()
+    except Exception as exc:  # noqa: BLE001 - a bad override must not be reported as a number
+        return None, [
+            f"segmentation: UNMEASURED — backend selection failed "
+            f"({type(exc).__name__}: {exc})"
+        ]
+
+    backend = runtime.backend
+    if backend is SegmentBackend.U2NET:
+        path = weights_path()
+        if not path.is_file():
+            return None, [
+                f"segmentation: UNMEASURED — backend {backend.value} selected by probe() has "
+                f"no model weights at {path} (run `make fetch-models`)"
+            ]
+    elif backend is SegmentBackend.BIREFNET:
+        runnable, why_not = birefnet_available()
+        if not runnable:
+            return None, [
+                f"segmentation: UNMEASURED — backend {backend.value} selected by probe() is "
+                f"not runnable: {why_not}"
+            ]
+    elif backend is SegmentBackend.SAM2_HOSTED:
+        return None, [
+            f"segmentation: UNMEASURED — backend {backend.value} selected by probe() needs a "
+            "deployed hosted endpoint, which this build does not have; set "
+            "SNAPLIST_SEGMENT_BACKEND=u2net|birefnet to use a local backend"
+        ]
+    else:
+        return None, [
+            f"segmentation: UNMEASURED — backend {backend.value} selected by probe() is not "
+            "a runnable backend"
+        ]
 
     from evals.tools import seg_iou
 
@@ -283,8 +318,10 @@ def _measure_segmentation() -> tuple[Measurement | None, list[str]]:
     # ADR-010: this function does NOT call the segmentation renderer and does not inject a
     # ReviewState into it; only seg_iou.main() does that. It states the register fact in prose,
     # read through the same helper the E1-T4 report uses so the two cannot disagree.
+    photo_line = pp.describe(rows)
     note = (
-        f"backend {meta['backend']} on {meta['device']}, mask source: {', '.join(sources)}; "
+        f"backend {meta['backend']} on {meta['device']}, photo source: {photo_line}; "
+        f"mask source: {', '.join(sources)}; "
         f"median {stats['median']:.4f}, worst {stats['min']:.4f}"
     )
     if machine_sources and not (ai_assisted_sources or hand_sources):
@@ -327,7 +364,7 @@ def _measure_segmentation() -> tuple[Measurement | None, list[str]]:
         where = str(golden.relative_to(ROOT))
     except ValueError:
         where = f"{golden} (outside the repo, via SNAPLIST_GOLDEN_DIR — not committed)"
-    notes = [f"segmentation: measured on {where} (n={meta['n']})"]
+    notes = [f"segmentation: measured on {where} (n={meta['n']}); photo source: {photo_line}"]
     if "provisional" in golden.name:
         notes.append(
             "that set is the web-sourced stand-in: algorithmic masks, chosen for colour "
@@ -380,6 +417,11 @@ def _measure_prettify() -> tuple[Measurement | None, list[str]]:
         f"(n={info['n']})"
         for name, info in meta.get("rectify_seconds_by_backend", {}).items()
     )
+    # `n` is the number of rows behind the mean, not the fixture count: `summarise()` drops a
+    # row whose SSIM is not finite, and printing the manifest count beside a mean computed over
+    # fewer rows is the reporting defect this harness exists to prevent.
+    n_behind_mean = int(stats["n_ssim"])
+    excluded = meta["n"] - n_behind_mean
     note = (
         f"mode {', '.join(meta['modes'])} · backend {', '.join(meta['backends'])} on "
         f"{', '.join(meta['devices'])} · wall clock prettify {backend_line}"
@@ -393,15 +435,24 @@ def _measure_prettify() -> tuple[Measurement | None, list[str]]:
         f"automatic detector alone (of which {stats['auto_ink_overlap_total']} px are printed "
         f"ink); mask coverage max {stats['mask_coverage_max']:.4f} against a cap of "
         f"{stats['coverage_cap']}"
+        + (
+            f"; {excluded} case(s) excluded from the mean because their SSIM was not finite"
+            if excluded
+            else ""
+        )
     )
     notes = [
         "prettify: measured on evals/fixtures/prettify (n="
-        f"{meta['n']}) — licensed photos with **synthetic** labels and folds drawn on them, so "
+        f"{n_behind_mean} behind the mean"
+        + (f", {excluded} of {meta['n']} excluded" if excluded else "")
+        + ") — licensed photos with **synthetic** labels and folds drawn on them, so "
         "it measures that the protection region is not invaded, never that a detector recalls "
         "real packaging logos"
     ]
     return (
-        Measurement(value=stats["mean"], n=meta["n"], set_name="fixtures/prettify", note=note),
+        Measurement(
+            value=stats["mean"], n=n_behind_mean, set_name="fixtures/prettify", note=note
+        ),
         notes,
     )
 
@@ -447,8 +498,13 @@ def _measure_rectify() -> tuple[Measurement | None, list[str]]:
             "there was no garment region to compare (ADR-011 §2.2 weight guard)"
         ]
 
+    # `summarise()` computes the mean over `n_measured`, which excludes a case whose warped
+    # coverage fell below the ADR-011 §2.2 guard. `Measurement.n` must be that count, not the
+    # manifest count, or a printed `n=9` would describe a mean of 8.
+    n_behind_mean = int(stats["n_measured"])
+    excluded = int(stats["n_unmeasured"])
     note = (
-        f"defined by {rectify_metric.DEFINITION_SOURCE} · measured on n={meta['n']} "
+        f"defined by {rectify_metric.DEFINITION_SOURCE} · measured on n={n_behind_mean} "
         f"photographs recorded in evals/fixtures/prettify/manifest.json "
         f"source.rectify_inputs (canvases {', '.join(f'{w}x{h}' for w, h in meta['canvases'])}, "
         f"quad source {', '.join(meta['quad_sources'])}) · median {stats['median']:.4f}, worst "
@@ -461,16 +517,24 @@ def _measure_rectify() -> tuple[Measurement | None, list[str]]:
         f"{rectify_metric.RESAMPLER_FLOOR} · {rectify_metric.THRESHOLD_SEMANTICS} · "
         f"{rectify_metric.CAPABILITY_LIMITS} · {rectify_metric.ADR_011_STATUS} · per-case "
         "evidence: evals/reports/rectify.md (`python -m evals.metrics.rectify`)"
+        + (
+            f"; {excluded} of {meta['n']} manifest cases are excluded from the mean because "
+            "their warped coverage fell below the ADR-011 §2.2 guard"
+            if excluded
+            else ""
+        )
     )
     notes = [
-        f"rectify: measured on the {meta['n']} provisional photographs (n={meta['n']}) — "
-        "machine-made alphas, so the alpha-bbox quad is a convention this metric verifies was "
-        "followed, not a ground truth it verifies is right"
+        f"rectify: measured on the {n_behind_mean} measured photographs "
+        f"(of {meta['n']} manifest cases"
+        + (f", {excluded} excluded" if excluded else "")
+        + ") — machine-made alphas, so the alpha-bbox quad is a convention this metric verifies "
+        "was followed, not a ground truth it verifies is right"
     ]
     return (
         Measurement(
             value=stats["mean"],
-            n=meta["n"],
+            n=n_behind_mean,
             set_name="evals/golden-provisional",
             note=note,
         ),
@@ -507,8 +571,12 @@ def _measure_attrs() -> tuple[dict[str, Measurement] | None, list[str]]:
             "`python -m evals.tools.collect_attrs`"
         ]
 
+    # The photos, not the predictions, decide whether this number is real-photo evidence:
+    # 10 of the 40 golden entries are `synthetic:imagegen`. The tally travels in the note.
+    photo_line = pp.describe(rows)
     note = (
         f"provider={meta['provider']} model={meta['model']} · "
+        f"photo source: {photo_line} · "
         f"{stats['n_measured']}/{stats['n']} measured, {stats['n_failed']} failed "
         "(failed entries stay in n as misses) · "
         "rules: category/pattern exact string, colour = primary-colour hit, "
@@ -531,7 +599,8 @@ def _measure_attrs() -> tuple[dict[str, Measurement] | None, list[str]]:
     }
     return attrs_measurements, [
         f"attrs: measured on evals/golden (n={stats['n']}, "
-        f"n_failed={stats['n_failed']}) from the frozen predictions artifact"
+        f"n_failed={stats['n_failed']}); photo source: {photo_line}; from the frozen "
+        "predictions artifact"
     ]
 
 
@@ -578,11 +647,14 @@ def _measure_dedupe() -> tuple[Measurement | None, list[str]]:
         "exact pairs short-circuit on sha256; near positives are same-source transforms, "
         "so near recall is an upper bound · per-pair verdicts: evals/reports/dedupe.md"
     )
+    # `n_distinct`, not `n_pairs`, is the count behind the rate: the denominator is the
+    # distinct pairs. Printing the 20 pairs beside a rate computed over 10 would repeat the
+    # defect D fixed for rectify.
     return (
-        Measurement(value=rate, n=n_pairs, set_name="fixtures/dedupe", note=note),
+        Measurement(value=rate, n=n_distinct, set_name="fixtures/dedupe", note=note),
         [
-            f"dedupe: measured on fixtures/dedupe (n_pairs={n_pairs}, "
-            f"n_distinct={n_distinct}, false_merge_rate={rate:.4f})"
+            f"dedupe: measured on fixtures/dedupe (n_distinct={n_distinct} behind the rate, "
+            f"n_pairs={n_pairs}, false_merge_rate={rate:.4f})"
         ],
     )
 

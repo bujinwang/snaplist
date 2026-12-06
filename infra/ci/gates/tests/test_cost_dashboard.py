@@ -232,6 +232,39 @@ class ParsingTest(TmpDirCase):
         for not_a_number in ("", "—", "-", "n/a", "UNMEASURED", "tbd"):
             self.assertIsNone(cd.parse_cost(not_a_number), not_a_number)
 
+    def test_a_leading_non_numeric_token_is_unmeasured_even_with_digits(self) -> None:
+        """`NUMBER_RE.search` read the `0` inside a sample count as a price. It must not."""
+        for cell in ("UNMEASURED (n=0)", "n/a (0 jobs)", "— (0)", "?", "tbd (0)"):
+            self.assertIsNone(cd.parse_cost(cell), cell)
+
+    def test_a_bare_zero_is_a_measured_zero(self) -> None:
+        self.assertEqual(cd.parse_cost("0"), 0.0)
+        self.assertEqual(cd.parse_cost("$0"), 0.0)
+        self.assertEqual(cd.parse_cost("0.0000 (±0.0000)"), 0.0)
+
+    def test_count_cells_use_the_same_leading_token_rule(self) -> None:
+        for cell in ("UNMEASURED (n=0)", "n/a (0 jobs)", "— (0)", "?"):
+            self.assertIsNone(cd.parse_count(cell), cell)
+        self.assertEqual(cd.parse_count("0"), 0, "a bare zero is a measured count of nothing")
+        self.assertEqual(cd.parse_count("20"), 20)
+        self.assertEqual(cd.parse_count("1,234"), 1234)
+
+    def test_unmeasured_markers_with_digits_never_produce_a_pass(self) -> None:
+        """The audit's reproduction, at the report level: three markers, no PASS."""
+        report = self.write_report(
+            "| stage | $/item | n |\n"
+            "|---|---|---|\n"
+            "| E1 | UNMEASURED (n=0) | UNMEASURED (n=0) |\n"
+            "| E2 | n/a (0 jobs) | n/a (0 jobs) |\n"
+            "| E3 | — (0) | — (0) |\n"
+        )
+        dash = cd.build_dashboard(report)
+        self.assertIsNone(dash.total)
+        self.assertNotIn("PASS", dash.verdict)
+        self.assertIn("UNREACHABLE", dash.verdict)
+        self.assertIsNone(dash.rows[0].cost)
+        self.assertIsNone(dash.rows[0].n)
+
     def test_e4_is_reported_but_excluded_from_the_total(self) -> None:
         report = self.write_report(WITH_E4)
         dash = cd.build_dashboard(report)

@@ -1727,3 +1727,26 @@ markers in `StageMeta.notes`.
 * **Limitation.** The hull is over all garment pixels, so a disconnected silhouette (detached
   accessory, far-apart trouser legs) is treated as one convex blob and the quad spans the gap;
   the bbox fallback has the same blind spot. Neither is connectivity-aware.
+
+# Eval-report honesty addendum (2026-12-06)
+
+Four reporting defects found by audit, fixed without changing any fixture or inventing a number:
+
+* **Photo source is now part of every segmentation/attrs number.** `evals/photo_provenance.py`
+  turns each measured row's `photo_source` into a tally (`n=20: 10 real, 10 synthetic:imagegen
+  — synthetic entries are not real-photo evidence`) and `evals/run.py`, `evals/tools/seg_iou.py`
+  and `evals/metrics/attrs.py` carry it into the measurement note and the report. In the golden
+  profile, `validate_golden.py` now fails a masked entry with no `photo_source`, so a synthetic
+  photo cannot silently pass as a real one.
+* **`cost_dashboard.parse_cost` / `parse_count` require a leading number.** `UNMEASURED (n=0)`,
+  `n/a (0 jobs)` and `— (0)` are now `None`, not `$0.0000`/`0`; a bare `0` remains a measured
+  zero. The audit's three markers therefore produce `UNMEASURED` + `UNREACHABLE`, never `PASS`.
+* **Segmentation asks the backend `probe()` selected.** A BiRefNet-only machine is measured
+  instead of being refused for a missing `u2net.onnx`; both the measured note and the
+  `UNMEASURED` reason name the backend.
+* **Rectify/prettify/dedupe `n` is the count behind the number.** `Measurement.n` uses
+  `stats["n_measured"]` (rectify), `stats["n_ssim"]` (prettify) and `n_distinct` (dedupe,
+  the false-merge rate's denominator); when a case is excluded, the note says how many and why.
+
+Verified by `python -m pytest evals/tests infra/ci/gates/tests -q` and
+`python -m evals.run --suite vision`; two new tests were mutated red and restored before commit.
