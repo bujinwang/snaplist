@@ -507,3 +507,9 @@ The shell rendered `isPro ? "Pro" : "Free"`, so a **Starter** subscriber read "F
 header — the boolean could not express three plans. The header now renders the plan from
 `GET /v1/usage` (`quota.plan`, exposed by `planName()`), falling back to the boolean only until
 the server answers. Mock mode has no server, so it keeps the boolean.
+
+### Current suite (2026-12-06)
+
+`cd apps/mobile && node --test test/*.test.mjs` → **200 tests, 200 pass, 0 fail**;
+`npx tsc --noEmit` exits 0; `pnpm -w test` (mobile + shared) exits 0. The counts quoted earlier
+in this document are dated snapshots, not retractions of their behavioural claims.
