@@ -2398,7 +2398,31 @@ gone.
 0 fail**; `npx tsc --noEmit` → exit 0. Not verified here: a live server round trip, the same
 limitation §22 records.
 
-## 24. Security fix — 2026-12-06: an unset `ENV` no longer opens local-dev auth
+## 24. Fix — 2026-12-06: merge no longer 503s on a shared idempotency key
+
+**Defect.** `merge_anonymous_account` re-pointed `idempotency_keys` with a blind
+`update ... set user_id = ? where user_id = ?`. That table's primary key is
+`(user_id, endpoint, key)`; when the anonymous account and the target both used the same
+`Idempotency-Key` on the create endpoint, the update collided and raised SQLite
+`IntegrityError` / Postgres `UniqueViolation`. Neither is a `RepositoryError`, so
+`apps/api/routers/account.py` answered 503, the transaction rolled back, and **every retry
+failed identically** — the anonymous rows could never merge.
+
+**Fix.** Before re-pointing, both backends now delete the source's rows whose
+`(endpoint, key)` already exists under the target. A colliding key cannot be preserved twice
+under one primary key, so this is first-write-wins: the target's row survives, deterministically,
+and a replay of the shared key returns the target's item. Source keys the target never used still
+move and still replay to the moved item. Also corrected the SQLite method's return annotation
+(`-> int` → `tuple[UUID, int]`) to match the Protocol and the Postgres twin.
+
+**Verified:** `ruff` clean. API suite: **456 passed / 1 skipped** (SQLite) and
+**697 passed / 4 skipped** with `SNAPLIST_TEST_PG` (both backends). New regression tests
+`test_merge_survives_a_shared_idempotency_key` and `test_merge_moves_non_colliding_idempotency_rows`
+run on both backends; mutation proof: removing the collision delete reproduces the exact
+`UNIQUE constraint failed: idempotency_keys.user_id, idempotency_keys.endpoint,
+idempotency_keys.key` and the test fails, then the fix was restored.
+
+## 25. Security fix — 2026-12-06: an unset `ENV` no longer opens local-dev auth
 
 **The defect.** `Settings.env` defaults to `"local"`, and `resolve_auth_mode` used to return
 `AuthMode.LOCAL_DEV` for any local-looking `ENV` with no JWT source. A deployment that configured
