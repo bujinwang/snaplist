@@ -23,6 +23,12 @@ rather than in a new field: an inference is pinned to `CONFIDENCE_FLOOR - 0.05`,
 published title/description/keywords/CSV. A guess is allowed to exist; it is not allowed to be
 published as a fact. Confidence defaults to 0.0 for every field the VLM did not score —
 UNMEASURED, never a flattering guess — and sub-threshold fields land in `needs_review`.
+
+One consequence is enforced deliberately: if NO field reaches `CONFIDENCE_FLOOR`, the response
+is not a usable extraction. `extract_from_response` raises `AttributeExtractionFailed`
+(`reason_code="low_confidence"`) rather than returning a record whose every field is in
+`needs_review` — otherwise the job pipeline would store it, mark the job done, and the eval
+collector would count it as a measured prediction (CONTRACTS §4).
 """
 
 from __future__ import annotations
@@ -236,6 +242,11 @@ def extract_from_response(
     unit tests it replays an on-disk fixture. Schema errors (including `extra="forbid"`
     violations from ItemAttributes) trigger ONE repair attempt, then fail as
     `low_confidence`. Two attempts total, never more — the retry budget is a contract.
+
+    A schema-valid response whose confidence map has no field at/above `CONFIDENCE_FLOOR` is
+    also a failure (`low_confidence`), raised immediately rather than repaired: retrying JSON
+    syntax cannot make the model more certain, and a record with every field in `needs_review`
+    is not a measurement. A *partial* result (at least one confident field) still returns.
     """
     last_error = ""
     original = ""
@@ -256,6 +267,12 @@ def extract_from_response(
             last_error = f"{type(exc).__name__}: {exc}"
             continue
         attrs, dropped = _apply_evidence_and_confidence(envelope, model_version)
+        if all(score < CONFIDENCE_FLOOR for score in attrs.confidence.values()):
+            raise AttributeExtractionFailed(
+                "all fields fell below the publish floor "
+                f"({CONFIDENCE_FLOOR}); the VLM returned no field it could score confidently",
+                attempts=attempt,
+            )
         return ExtractionOutcome(attrs, attempt, attempt == 2, dropped)
 
     raise AttributeExtractionFailed(
