@@ -12,7 +12,8 @@ than as an implementation detail:
   survive as NULL: a free job and an unmeasured job are different claims.
 * `AssetWrite.meta` — a caller may describe its own work but may not restate the digest.
 * `asset_pack` — the CLI and the pipeline share one derivation, so the tests pin the properties
-  both depend on (passthrough, resize, alpha fidelity).
+  both depend on (byte-for-byte passthrough, refusing a photo-space alpha on a different canvas,
+  alpha fidelity).
 """
 
 from __future__ import annotations
@@ -27,7 +28,9 @@ import pytest
 from PIL import Image
 
 from apps.api import usage
+from apps.api.jobs import pipeline
 from apps.api.jobs.errors import JobFailure
+from apps.api.jobs.pipeline import run_full_pipeline
 from apps.api.jobs.state_machine import MAX_ATTEMPTS
 from apps.api.jobs.worker import JobWorker
 from apps.api.jobs.writeback import (
@@ -39,9 +42,14 @@ from apps.api.jobs.writeback import (
     write_back,
 )
 from apps.api.repository import JobRecord, Repository
-from apps.api.schemas import JobKind, JobState, ReasonCode
+from apps.api.schemas import ItemAttributes, JobKind, JobState, ReasonCode
 from apps.api.storage import LocalStorage
 from packages.vision import asset_pack
+from packages.vision.matte import MatteResult
+from packages.vision.prettify import PrettifyResult
+from packages.vision.rectify import RectifyResult
+from packages.vision.segment import SegmentResult
+from packages.vision.types import StageMeta
 
 USER_A = UUID("33333333-3333-4333-8333-333333333333")
 EVENT_JOB_REFUNDED = "job_refunded"
@@ -381,14 +389,17 @@ def test_alpha_for_canvas_passes_an_equal_size_alpha_through_byte_for_byte() -> 
     assert asset_pack.alpha_for_canvas(alpha, flat) is alpha
 
 
-def test_alpha_for_canvas_resizes_to_the_flat_canvas() -> None:
+def test_alpha_for_canvas_refuses_a_photo_space_alpha_on_a_different_canvas() -> None:
+    """Rescaling the photo-space alpha is what put the mask in the wrong geometry.
+
+    `rectify()` returns the warped alpha on the flat-lay canvas, so a mismatch here means the
+    caller passed the wrong bytes (usually the matte). Refusing beats silently shipping a mask
+    that lines up with neither the garment nor the photo.
+    """
     flat = _png((60, 40), "RGB", (200, 100, 50))
     alpha = _png((30, 20), "L", 200)
-    out = asset_pack.alpha_for_canvas(alpha, flat)
-    with Image.open(io.BytesIO(out)) as opened:
-        assert opened.size == (60, 40)
-        assert opened.mode == "L"
-        assert opened.getpixel((30, 20)) == 200, "a flat fill stays flat through a bilinear resize"
+    with pytest.raises(ValueError, match="warped alpha"):
+        asset_pack.alpha_for_canvas(alpha, flat)
 
 
 def test_cutout_png_composites_the_photo_onto_the_alpha_exactly() -> None:
@@ -407,12 +418,13 @@ def test_cutout_png_composites_the_photo_onto_the_alpha_exactly() -> None:
 
 def test_the_cli_uses_the_shared_derivations_rather_than_its_own_copies() -> None:
     """One derivation, two consumers. If somebody re-adds a private copy to the CLI, the two
-    will drift on interpolation or on the passthrough rule and nothing would notice."""
+    will drift on the passthrough rule and nothing would notice. The alpha is no longer derived
+    in the CLI at all: it comes back from `rectify()` already warped onto the canvas."""
     from packages.vision import cli
 
     assert cli.cutout_png is asset_pack.cutout_png
-    assert cli.alpha_for_canvas is asset_pack.alpha_for_canvas
     assert not hasattr(cli, "_alpha_on_flat_canvas"), "the private copy is gone, not duplicated"
+    assert not hasattr(cli, "alpha_for_canvas"), "the CLI uses rectify's warped alpha"
 
 
 def test_asset_pack_imports_nothing_from_the_job_layer() -> None:
@@ -422,3 +434,97 @@ def test_asset_pack_imports_nothing_from_the_job_layer() -> None:
         text = handle.read()
     assert "apps.api" not in text
     assert "httpx" not in text
+
+
+# --------------------------------------------------- A5: the pipeline uses the warped alpha
+
+
+class _FakeExtractor:
+    name = "fake-vlm"
+
+    def extract(self, image: bytes) -> ItemAttributes:
+        assert image, "the extractor must be handed the photo bytes"
+        return ItemAttributes(
+            category="top",
+            colors=["black"],
+            pattern="solid",
+            material=[],
+            confidence={"category": 0.9},
+            model_version="fake-vlm-1",
+        )
+
+
+class _SourceStorage:
+    """A minimal storage double; this test is about which alpha is passed, not object storage."""
+
+    def __init__(self, photo: bytes) -> None:
+        self._photo = photo
+
+    def read(self, key: str) -> bytes:
+        return self._photo
+
+    def write(self, key: str, data: bytes, **_kwargs: object) -> object:
+        return object()
+
+
+def test_pipeline_hands_prettify_the_alpha_warped_onto_the_flat_lay_canvas(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pipeline must use `RectifyResult.alpha_flat_png`, not a resized matte.
+
+    The bug: `rectify()` returned only `flat_png`, so the pipeline resized the photo-space matte
+    onto the canvas. The flat-lay's garment is warped to fill the canvas; the resized mask stays
+    where the bbox was in the photo, so `prettify` cleans the wrong region. The two alphas here
+    have different contents *and* canvases, so passing the matte (or anything resized from it)
+    cannot satisfy the assertion.
+    """
+    job = make_job(repository)
+    photo = _png((5, 6), "RGB", (10, 20, 30))
+    matte_alpha = _png((5, 6), "L", 77)
+    flat = _png((9, 11), "RGB", (40, 50, 60))
+    warped_alpha = _png((9, 11), "L", 200)
+
+    monkeypatch.setattr(
+        pipeline,
+        "segment",
+        lambda *_a, **_k: SegmentResult(mask_png=_png((5, 6), "L", 255), meta=StageMeta("segment")),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "matte",
+        lambda *_a, **_k: MatteResult(alpha_png=matte_alpha, meta=StageMeta("matte")),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "rectify",
+        lambda *_a, **_k: RectifyResult(
+            flat_png=flat,
+            homography=(),
+            meta=StageMeta("rectify"),
+            alpha_flat_png=warped_alpha,
+        ),
+    )
+
+    seen: dict[str, bytes] = {}
+
+    def recording_prettify(flat_png: bytes, alpha_png: bytes, **kwargs: object) -> PrettifyResult:
+        seen["flat"] = flat_png
+        seen["alpha"] = alpha_png
+        return PrettifyResult(
+            prettified_png=_png((9, 11), "RGB", (70, 80, 90)), meta=StageMeta("prettify")
+        )
+
+    monkeypatch.setattr(pipeline, "prettify", recording_prettify)
+
+    run_full_pipeline(
+        job,
+        repository,
+        _SourceStorage(photo),  # type: ignore[arg-type]
+        extractor_factory=_FakeExtractor,  # type: ignore[arg-type]
+    )
+
+    assert seen["flat"] is flat
+    assert seen["alpha"] is warped_alpha, (
+        "prettify must get the alpha rectify warped onto the canvas"
+    )
+    assert seen["alpha"] != matte_alpha, "the photo-space matte belongs to a different geometry"
