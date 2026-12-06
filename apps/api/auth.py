@@ -20,15 +20,22 @@ Three inputs decide how a request is authenticated, in this order:
     unsigned or `RS256` token it has no key for.
 
 `local_dev`
-    Only when neither of the above is configured *and* `ENV` is local/test/development. The
-    caller identifies itself with `X-SnapList-User-Id: <uuid>`. This is **not
-    authentication**: it is a development stand-in so the vertical slice and its
+    Only when neither of the above is configured *and* `ENV` was explicitly set to
+    local/test/development. The caller identifies itself with `X-SnapList-User-Id: <uuid>`.
+    This is **not authentication**: it is a development stand-in so the vertical slice and its
     cross-user-isolation tests can run with zero credentials. Every `/v1` response carries
     `x-snaplist-auth-mode: local_dev` so a client cannot mistake one for the other, and the
-    header is refused outright the moment a JWT source exists or ENV is production.
+    header is refused outright the moment a JWT source exists or ENV is not local.
 
-There is no fourth mode. A production deployment with no key source gets 503 on every `/v1`
-route — a misconfiguration must be loud, not an open door.
+    An *unset* `ENV` is deliberately not enough. If any cloud credential is configured
+    (Supabase, Stripe, FASHN, Modal) but `ENV` was never supplied, the process could be a
+    deployment that forgot one variable — treating the `"local"` fallback as consent would
+    reopen the unverified header to anyone, and with it `POST /v1/account/merge`. That
+    ambiguous case is `UNCONFIGURED` (503), not `local_dev`. A truly empty checkout — no
+    credentials at all — still gets local dev, which is what `make test` relies on.
+
+There is no fourth mode. A deployment with no key source gets 503 on every `/v1` route — a
+misconfiguration must be loud, not an open door.
 
 `alg: none` (and any algorithm other than the three above) is refused with 501, not accepted.
 """
@@ -63,6 +70,19 @@ MERGE_INTO_HEADER = "x-snaplist-merge-into"
 # real secret. `staging` and `production` are deliberately absent.
 LOCAL_ENVS = frozenset({"local", "test", "development"})
 
+#: Settings fields that mean this process talks to a real service. They never authenticate a
+#: caller themselves; they only break the "was ENV set?" tie. Any one of them being non-empty
+#: while ENV is at its fallback makes the configuration ambiguous, and ambiguous is 503.
+CLOUD_CREDENTIAL_FIELDS = (
+    "supabase_url",
+    "supabase_service_key",
+    "stripe_secret",
+    "stripe_webhook_secret",
+    "fashn_api_key",
+    "modal_token_id",
+    "modal_token_secret",
+)
+
 # 30 seconds of clock skew tolerance, the usual allowance for a laptop that just woke up.
 CLOCK_SKEW_SECONDS = 30
 
@@ -90,13 +110,40 @@ class Caller:
     verified: bool
 
 
+def _env_was_explicitly_set(settings: Settings) -> bool:
+    """True when `ENV` came from the environment, `.env`, or a constructor keyword.
+
+    A bare `Settings()` leaves every field out of `model_fields_set`; pydantic-settings adds a
+    field the moment any source supplies it. That is exactly the distinction the fail-safe
+    needs: "the operator chose local" versus "nobody chose anything".
+    """
+    return "env" in settings.model_fields_set
+
+
+def _has_cloud_credentials(settings: Settings) -> bool:
+    """Whether this process is configured for any hosted service at all."""
+    return any(getattr(settings, field) for field in CLOUD_CREDENTIAL_FIELDS)
+
+
 def resolve_auth_mode(settings: Settings) -> AuthMode:
-    """A real key source (JWKS or HS256 secret) wins over the local-dev stand-in."""
+    """A real key source wins; local dev requires a local ENV that was actually chosen.
+
+    `Settings.env` defaults to `"local"` so an empty `.env` works, but that fallback is not
+    evidence of a laptop. If `ENV` was never supplied and any cloud credential is present, we
+    cannot distinguish a misconfigured deployment from a bare checkout — and guessing "local"
+    would accept `X-SnapList-User-Id: <any uuid>` without verification. Refuse instead (503).
+    """
     if settings.supabase_jwks_url or settings.supabase_jwt_secret:
         return AuthMode.SUPABASE_JWT
-    if settings.env.lower() in LOCAL_ENVS:
+    if settings.env.lower() not in LOCAL_ENVS:
+        return AuthMode.UNCONFIGURED
+    if _env_was_explicitly_set(settings):
         return AuthMode.LOCAL_DEV
-    return AuthMode.UNCONFIGURED
+    # ENV is still at its fallback. No credentials means an unambiguous bare checkout, which is
+    # how `make test` / `make dev` run; any credential makes the missing ENV a real ambiguity.
+    if _has_cloud_credentials(settings):
+        return AuthMode.UNCONFIGURED
+    return AuthMode.LOCAL_DEV
 
 
 # ---------------------------------------------------------------------------------------
@@ -373,9 +420,9 @@ def _caller_from_jwt(
 def _caller_from_local_header(local_user: str | None) -> Caller:
     if not local_user:
         raise errors.unauthorized(
-            "Local dev auth: send `X-SnapList-User-Id: <uuid>`. No JWT source is configured, "
-            "so this header stands in for a verified Supabase token and is refused in "
-            "production."
+            "Local dev auth: send `X-SnapList-User-Id: <uuid>`. No JWT source is configured and "
+            "ENV is an explicit local value, so this header stands in for a verified Supabase "
+            "token and is refused outside a deliberate local environment."
         )
     try:
         user_id = UUID(local_user.strip())
