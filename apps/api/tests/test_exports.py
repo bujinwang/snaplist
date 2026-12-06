@@ -18,6 +18,7 @@ What is pinned here, and why each one exists:
 
 from __future__ import annotations
 
+import re
 import shutil
 from uuid import UUID
 
@@ -49,11 +50,18 @@ ATTRIBUTES = {
 CSV_ACCEPT = {"accept": "text/csv"}
 
 
+def _asset_key(headers: dict[str, str], item_id: str, name: str) -> str:
+    """The key the real pipeline writes, not a URL: `items/<user>/<item>/<name>`."""
+    return f"items/{headers['x-snaplist-user-id']}/{item_id}/{name}"
+
+
 def _prepared_item(
     client: TestClient,
     headers: dict[str, str],
     repository: SqliteRepository,
     attributes: dict[str, object] | None = None,
+    *,
+    with_prettified: bool = True,
 ) -> str:
     ids = create_item(client, headers)
     patched = client.patch(
@@ -62,13 +70,23 @@ def _prepared_item(
         json=attributes if attributes is not None else ATTRIBUTES,
     )
     assert patched.status_code == 200, patched.text
-    repository.set_asset(
-        UUID(ids["item_id"]),
-        user_id=UUID(headers["x-snaplist-user-id"]),
-        kind="prettified",
-        storage_path="https://example.test/items/1/prettified.png",
-    )
+    if with_prettified:
+        repository.set_asset(
+            UUID(ids["item_id"]),
+            user_id=UUID(headers["x-snaplist-user-id"]),
+            kind="prettified",
+            # A production-shaped object key, not a URL: `assets.storage_path` is canonical
+            # and signing happens on the way out (see apps/api/storage.py).
+            storage_path=_asset_key(headers, ids["item_id"], "prettified.png"),
+        )
     return ids["item_id"]
+
+
+def _signed_url_pattern(headers: dict[str, str], item_id: str, name: str) -> str:
+    return (
+        rf"{re.escape(_asset_key(headers, item_id, name))}"
+        r"\?exp=\d+&sig=[0-9a-f]{64}"
+    )
 
 
 # ---------------------------------------------------------------------------------------
@@ -100,6 +118,83 @@ def test_default_response_is_a_json_envelope_with_manual_columns(
     assert body["warnings"], "the unverified-column warnings must survive to the client"
     assert body["csv"].startswith("*Action(SiteID=US")
     assert "crewneck tee" in body["csv"]
+
+
+def test_export_signs_the_prettified_key_into_a_fetchable_url(
+    client: TestClient, headers_a: dict[str, str], repository: SqliteRepository
+) -> None:
+    """The CSV's photo column must be a signed URL, not the private object key.
+
+    `assets.storage_path` is `items/<user>/<item>/prettified.png`, which a marketplace cannot
+    fetch from a private bucket. `GET /v1/items` signs at read time; the export must do the same
+    or every seller ships a `PicURL` that 404s.
+    """
+    item_id = _prepared_item(client, headers_a, repository)
+    response = client.post(
+        "/v1/exports", headers=headers_a, json={"marketplace": "ebay", "item_ids": [item_id]}
+    )
+    assert response.status_code == 200, response.text
+    csv = response.json()["csv"]
+    assert re.search(_signed_url_pattern(headers_a, item_id, "prettified.png"), csv), csv
+    assert "http://testserver/v1/assets/" in csv
+    # A raw key (no host, no signature) would not be fetchable and must not appear alone.
+    assert "https://example.test" not in csv
+
+
+def test_text_csv_also_carries_the_signed_url(
+    client: TestClient, headers_a: dict[str, str], repository: SqliteRepository
+) -> None:
+    item_id = _prepared_item(client, headers_a, repository)
+    response = client.post(
+        "/v1/exports",
+        headers={**headers_a, **CSV_ACCEPT},
+        json={"marketplace": "ebay", "item_ids": [item_id]},
+    )
+    assert response.status_code == 200, response.text
+    assert re.search(_signed_url_pattern(headers_a, item_id, "prettified.png"), response.text)
+
+
+def test_export_signs_every_on_model_url(
+    client: TestClient, headers_a: dict[str, str], repository: SqliteRepository
+) -> None:
+    item_id = _prepared_item(client, headers_a, repository)
+    repository.set_asset(
+        UUID(item_id),
+        user_id=UUID(headers_a["x-snaplist-user-id"]),
+        kind="on_model",
+        storage_path=_asset_key(headers_a, item_id, "on_model.png"),
+    )
+    response = client.post(
+        "/v1/exports", headers=headers_a, json={"marketplace": "ebay", "item_ids": [item_id]}
+    )
+    assert response.status_code == 200, response.text
+    csv = response.json()["csv"]
+    assert re.search(_signed_url_pattern(headers_a, item_id, "prettified.png"), csv)
+    assert re.search(_signed_url_pattern(headers_a, item_id, "on_model.png"), csv)
+
+
+def test_a_missing_prettified_asset_stays_absent_and_refuses_only_that_row(
+    client: TestClient, headers_a: dict[str, str], repository: SqliteRepository
+) -> None:
+    """No key is None-signed or replaced by an invented URL: the row is refused by name."""
+    good = _prepared_item(client, headers_a, repository)
+    no_photo = _prepared_item(client, headers_a, repository, with_prettified=False)
+    response = client.post(
+        "/v1/exports",
+        headers=headers_a,
+        json={"marketplace": "ebay", "item_ids": [good, no_photo]},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [row["item_id"] for row in body["exported"]] == [good]
+    assert body["refused"] == [
+        {"item_id": no_photo, "reason": "insufficient_data", "fields": ["prettified_url"]}
+    ]
+    csv = body["csv"]
+    assert re.search(_signed_url_pattern(headers_a, good, "prettified.png"), csv)
+    assert _asset_key(headers_a, no_photo, "prettified.png") not in csv
+    assert "None" not in csv
+    assert "null" not in csv
 
 
 def test_empty_manual_columns_is_an_empty_array_never_omitted(
