@@ -185,6 +185,12 @@ async def create_item(
     job_id: UUID
     try:
         with repository.transaction():
+            # Serialize this user's enqueue path before the two read-then-write pairs below
+            # (idempotency lookup → store, quota read → ledger append). On Postgres this is an
+            # advisory lock released with the transaction; on SQLite it is a no-op because the
+            # transaction already serializes writers. Two API processes with the same user id
+            # therefore cannot both miss the key or both spend the last unit.
+            repository.lock_user_for_write(caller.user_id)
             if idempotency_key is not None:
                 replay_of = repository.get_idempotent_item(
                     idempotency_key, user_id=caller.user_id, endpoint=CREATE_ENDPOINT
@@ -384,6 +390,9 @@ def rerender_item(
     job_id: UUID
     try:
         with repository.transaction():
+            # Same serialization as `create_item`: the rerender spends a unit and uses an
+            # idempotency key, and both are read-then-write inside this transaction.
+            repository.lock_user_for_write(caller.user_id)
             record = repository.get_item(parsed_id, user_id=caller.user_id)
             if record is None:
                 # Also covers a soft-deleted item: get_item excludes deleted rows by default.

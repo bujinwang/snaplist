@@ -414,6 +414,19 @@ class Repository(Protocol):
         self, key: str, *, user_id: UUID, endpoint: str, item_id: UUID, job_id: UUID
     ) -> None: ...
 
+    def lock_user_for_write(self, user_id: UUID) -> None:
+        """Serialize the enqueue path for one user inside the caller's transaction.
+
+        The enqueue path is read-then-write twice: `spend_one` reads the quota balance and then
+        appends a ledger row, and `create_item` reads the idempotency key and then creates +
+        stores. On a backend with more than one connection under READ COMMITTED, two API
+        processes can both read the same pre-write state. This method takes a lock scoped to
+        `user_id` and to the caller's transaction: held until commit/rollback, so both windows
+        close. SQLite's single connection + `begin immediate` already serializes writers, so
+        its implementation is a no-op.
+        """
+        ...
+
     # -- analytics funnel (`public.events`) -------------------------------------------
     # Not to be confused with `append_usage_event` above: that one writes the quota ledger,
     # this one writes the funnel. `count_events` also counts `usage_events` and is unrelated
@@ -876,6 +889,15 @@ class SqliteRepository:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def lock_user_for_write(self, _user_id: UUID) -> None:
+        """No-op: this backend's transaction already serializes the enqueue path.
+
+        `transaction()` holds an `RLock` and opens `begin immediate`, so no second writer can
+        interleave between `spend_one`'s quota read and its ledger append, or between the
+        idempotency lookup and the store. The method exists so the router stays
+        backend-agnostic; it must be called inside `transaction()` like its Postgres twin.
+        """
 
     def _query(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -1670,6 +1692,27 @@ class PostgresRepository:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def lock_user_for_write(self, user_id: UUID) -> None:
+        """Take a transaction-scoped advisory lock keyed on `user_id`.
+
+        `pg_advisory_xact_lock` is released on commit/rollback, so the caller must already be
+        inside `transaction()`; calling it standalone would let `_execute` commit the implicit
+        transaction immediately and release the lock in the same statement.
+
+        `hashtextextended(<uuid>, 0)` is the deterministic mapping a uuid needs to reach the
+        one-bigint form of the lock function. Two processes that both build the key from the
+        same `user_id` contend on the same lock; different users do not.
+
+        Advisory locks need no schema change and do not outlive the connection: the server
+        releases them with the backend, so a crashed process cannot strand a user's writes.
+        This is the Postgres half of `SqliteRepository.lock_user_for_write`, whose single
+        connection makes it a no-op.
+        """
+        self._execute(
+            "select pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (str(user_id),),
+        )
 
     def truncate_all(self) -> None:
         """Test helper: wipe data (not schema) so each test starts clean.

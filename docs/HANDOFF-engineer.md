@@ -2499,3 +2499,38 @@ Two confirmed backend defects, fixed on `fix/quota-metric-and-replay`:
 Mutation proofs: restoring the old rollback behaviour makes the metric test fail
 `assert 0 == 1`; dropping the stored-asset lookup makes the replay test fail
 `.../source == .../source.jpg`. Both restored afterwards.
+
+## 28. Concurrency fix — 2026-12-06: the enqueue path is serialized per user on Postgres
+
+**The defect.** `usage.spend_one` reads the plan + `quota_units_used` and then appends
+`item_enqueued`; `create_item` reads the idempotency mapping and, on a miss, creates an item +
+job, spends, and stores the key. `PostgresRepository.transaction()` is READ COMMITTED and
+nothing locks the ledger, so two API processes (uvicorn `--workers N`, two replicas) can both
+read `used=2` against a free limit of 3 and both spend — ending at 4 — and two concurrent
+retries of one `Idempotency-Key` can both miss, both create, and the later store overwrites the
+key. SQLite was already safe: one connection, `begin immediate`, one `RLock`.
+
+**The fix.** `Repository.lock_user_for_write(user_id)` is a protocol method. `SqliteRepository`
+is a documented no-op (its transaction already serializes writers). `PostgresRepository` runs
+`select pg_advisory_xact_lock(hashtextextended(%s, 0))` inside the caller's transaction; the
+lock is released automatically on commit/rollback. Both `create_item` and `rerender_item` call
+it immediately after opening their transaction, before the idempotency lookup, so the quota
+read-check-write and the miss-create-store pair are serial per user. No schema change and no
+migration: advisory locks are cluster state, not table state. The lock is never held across the
+HTTP request or the post-commit upload-URL signing.
+
+**Proof.** `apps/api/tests/test_quota_concurrency_pg.py` builds two `PostgresRepository`
+instances (two connections), seeds free usage at `limit - 1`, and starts two threads through a
+`threading.Barrier`. The spend test asserts exactly one success, exactly one
+`QuotaExceeded`, and final used `== limit`. A short sleep is injected *inside* the ledger
+append (after the read) only to widen the real read-to-write window so the race is observable
+on every run; it does not create the window. A second test runs the router's create transaction
+on both connections with the same key and asserts one item/job, one spend, and identical
+`(item_id, job_id)` results.
+
+**Verified 2026-12-06:** `ruff` clean. API suite **473 passed / 3 skipped** (SQLite) and
+**723 passed / 4 skipped** with `SNAPLIST_TEST_PG` (SQLite + Postgres parametrization; the two
+new PG-only tests run, not skip). Mutation proof: replacing `PostgresRepository.
+lock_user_for_write`'s body with `return` makes both new tests fail deterministically
+(`AssertionError: ['spent', 'spent']` and two different `(item_id, job_id)` pairs); restored
+afterwards.
