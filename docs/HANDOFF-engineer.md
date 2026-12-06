@@ -2397,3 +2397,26 @@ gone.
 **Verified 2026-12-02:** `cd apps/mobile && node --test test/*.test.mjs` → **154 tests, 154 pass,
 0 fail**; `npx tsc --noEmit` → exit 0. Not verified here: a live server round trip, the same
 limitation §22 records.
+
+## 24. Security fix — 2026-12-06: an unset `ENV` no longer opens local-dev auth
+
+**The defect.** `Settings.env` defaults to `"local"`, and `resolve_auth_mode` used to return
+`AuthMode.LOCAL_DEV` for any local-looking `ENV` with no JWT source. A deployment that configured
+`SUPABASE_URL`/`SUPABASE_SERVICE_KEY` but forgot `ENV` *and* the JWT source therefore accepted
+`X-SnapList-User-Id: <any uuid>` with no verification. With local dev active,
+`POST /v1/account/merge` let a caller name any victim uuid as the merge source, moving that
+account's rows.
+
+**The fix (option b: keep the field, require an explicit choice).** `apps/api/auth.py` now returns
+`LOCAL_DEV` only when `ENV` was explicitly supplied (`"env" in settings.model_fields_set`, which
+covers the process environment, `.env`, and constructor keywords) or when no cloud credential is
+configured at all. Any configured Supabase/Stripe/FASHN/Modal credential with an unset `ENV` is
+`UNCONFIGURED` → 503 on every `/v1` route. The default stays `"local"` so `make dev`/`make test`
+still work with a truly empty config; explicit `ENV=local` remains the deliberate dev opt-in.
+`.env.example` and `docs/RUNBOOK.md` §1 document the new rule.
+
+**Verified:** `ruff` clean; API suite **464 passed / 1 skipped** (SQLite) and **703 passed / 4
+skipped** with `SNAPLIST_TEST_PG` set (PostgreSQL). Mutation proof: restoring the old
+`resolve_auth_mode` (`if settings.env.lower() in LOCAL_ENVS: LOCAL_DEV`) makes the new unset-ENV
+tests red — the app returns 200 and labels the response `local_dev` where 503 is required;
+restored. No existing auth test was weakened.
