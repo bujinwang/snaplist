@@ -1743,3 +1743,16 @@ vocabulary for this: the raise lands in its `status="failed"` branch with the fo
 fields `None`, and `evals/metrics/attrs.py` counts it as a MISS rather than scoring fabricated
 attributes. Verified with unit tests only (no live VLM call and provider calls mocked); the real
 provider's confidence distribution is still UNMEASURED.
+
+### Runtime probe: credentials are not a backend (2026-12-06)
+
+An audit found that `probe()` rule 2 selected `sam2_hosted` whenever `MODAL_TOKEN_ID` /
+`MODAL_TOKEN_SECRET` were set, while `segment()` refuses that backend unconditionally. Those
+credentials exist for the job worker (E5-T3) and CatVTON (E4-T2), so any deployment that set
+them for those purposes had its default vision path fail on every call.
+
+Fix: rule 2 now asks `segment.sam2_hosted_available()` whether the backend is **runnable** —
+the same correction rule 3 already made for BiRefNet — and falls through to a local backend
+with a note when it is not. The old test that pinned "credentials select hosted" now pins the
+opposite truth; a second test keeps the policy for a future implementation by forcing the
+stage to report it runnable.
