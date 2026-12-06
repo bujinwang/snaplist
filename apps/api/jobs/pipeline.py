@@ -41,7 +41,7 @@ from apps.api.jobs.writeback import AssetWrite, write_back
 from apps.api.repository import JobRecord, Repository, utcnow
 from apps.api.schemas import ItemAttributes, ReasonCode
 from apps.api.storage import MissingObject, Storage, StorageError
-from packages.vision.asset_pack import alpha_for_canvas, cutout_png
+from packages.vision.asset_pack import cutout_png
 from packages.vision.attrs import (
     AttributeExtractionFailed,
     AttributeExtractor,
@@ -260,17 +260,15 @@ def run_full_pipeline(
         raise _failure(exc, stage="matte", decode_stage=True) from exc
     _beat(repository, job)  # matte
 
-    # 7-8. Rectify to the category's canvas, then bring the alpha onto that canvas.
+    # 7-8. Rectify to the category's canvas. The warped alpha comes back from the same warp, so
+    # it is already in the flat-lay's geometry — never resize the photo-space alpha onto the
+    # canvas here, or the mask and the garment land in different places.
     try:
         rect = rectify(photo, mt.alpha_png, attributes.category.value)
     except Exception as exc:  # noqa: BLE001
         raise _failure(exc, stage="rectify") from exc
-    _beat(repository, job)  # rectify
-    try:
-        alpha_flat = alpha_for_canvas(mt.alpha_png, rect.flat_png)
-    except Exception as exc:  # noqa: BLE001
-        raise _failure(exc, stage="alpha_for_canvas") from exc
-    _beat(repository, job)  # alpha_for_canvas
+    alpha_flat = rect.alpha_flat_png
+    _beat(repository, job)  # rectify + warped alpha
 
     # 9. CLASSICAL, explicitly. `prettify`'s default is PASS_THROUGH, so omitting `mode` would
     # silently ship the un-cleaned flat-lay while the report claimed cleanup ran. SDXL is never
@@ -400,12 +398,9 @@ def run_prettify_pipeline(
         rect = rectify(photo, mt.alpha_png, attributes.category.value)
     except Exception as exc:  # noqa: BLE001
         raise _failure(exc, stage="rectify") from exc
-    _beat(repository, job)  # rectify
-    try:
-        alpha_flat = alpha_for_canvas(mt.alpha_png, rect.flat_png)
-    except Exception as exc:  # noqa: BLE001
-        raise _failure(exc, stage="alpha_for_canvas") from exc
-    _beat(repository, job)  # alpha_for_canvas
+    # Same canvas, same warp: `rectify()` returns the mask already in the flat-lay's geometry.
+    alpha_flat = rect.alpha_flat_png
+    _beat(repository, job)  # rectify + warped alpha
     try:
         pt = prettify(rect.flat_png, alpha_flat, mode=PrettifyMode.CLASSICAL)
     except Exception as exc:  # noqa: BLE001

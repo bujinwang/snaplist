@@ -1107,7 +1107,10 @@ def test_shape_mismatch_names_the_cause() -> None:
     with pytest.raises(ValueError) as excinfo:
         prettify(flat, png_bytes(other_alpha), mode=PrettifyMode.CLASSICAL)
     assert "alpha shape" in str(excinfo.value)
-    assert "rectify" in str(excinfo.value)
+    # The message must name the fix, not a workaround: since E2-T1's warp fix, rectify()
+    # returns the canvas-sized alpha, and resizing a photo-space alpha is the defect.
+    assert "alpha_flat_png" in str(excinfo.value)
+    assert "rectify" in str(excinfo.value).lower()
 
 
 def test_empty_garment_is_named_not_guessed() -> None:

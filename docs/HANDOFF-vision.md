@@ -1728,6 +1728,26 @@ markers in `StageMeta.notes`.
   accessory, far-apart trouser legs) is treated as one convex blob and the quad spans the gap;
   the bbox fallback has the same blind spot. Neither is connectivity-aware.
 
+# E2-T1 fix (2026-12-06) — the flat-lay and its alpha share one warp
+
+`rectify()` now returns `RectifyResult.alpha_flat_png`: the alpha resampled by the *same*
+inverse homography and bilinear sampler as `flat_png`, encoded as an 8-bit `L` PNG on the
+canonical canvas. The pipeline (`apps/api/jobs/pipeline.py`) and the CLI
+(`packages/vision/cli.py`) pass that alpha to `prettify` instead of resizing the photo-space
+matte onto the canvas.
+
+The defect this removes: the old path resized the matte with
+`PIL.Image.resize(flat_size, BILINEAR)`. The flat-lay's garment bbox is warped to fill the
+canvas, while the resized mask stayed where the bbox sat in the photo, so the two described
+different regions (audit-measured IoU ≈ 0.333). `prettify`'s wrinkle mask/fill then targeted
+the wrong region and the shipped `prettified.png` was only partly cleaned; `cutout.png` was
+unaffected. `alpha_for_canvas` now refuses a size mismatch with a `ValueError` that names
+`RectifyResult.alpha_flat_png` (the byte-for-byte same-size pass-through is unchanged), so a
+photo-space alpha can no longer be silently rescaled. New tests: an off-centre synthetic
+garment asserts flat-lay-vs-warped-alpha IoU > 0.9 (the resize scores ~0.31), and the pipeline
+asserts it hands `prettify` the warped alpha. Verified on synthetic images only; no model
+weights or accelerator were involved in this change.
+
 ### Runtime probe: credentials are not a backend (2026-12-06)
 
 An audit found that `probe()` rule 2 selected `sam2_hosted` whenever `MODAL_TOKEN_ID` /
