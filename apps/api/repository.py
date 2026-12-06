@@ -1536,7 +1536,9 @@ class SqliteRepository:
             return None
         return UUID(rows[0]["merged_into"])
 
-    def merge_anonymous_account(self, *, anonymous_user_id: UUID, target_user_id: UUID) -> int:
+    def merge_anonymous_account(
+        self, *, anonymous_user_id: UUID, target_user_id: UUID
+    ) -> tuple[UUID, int]:
         """Re-point every row owned by `anonymous_user_id` to `target_user_id`.
 
         ADR-003 §4: a genuine merge (anonymous seller signs into an *existing* account) is
@@ -1595,6 +1597,23 @@ class SqliteRepository:
             "select id from items where user_id = ?", (str(anonymous_user_id),)
         )
         moved = len(item_rows)
+        # A key is scoped to its owner by the primary key (user_id, endpoint, key). If both
+        # accounts used the same Idempotency-Key on the same endpoint, re-pointing the source's
+        # row would collide with the target's and violate that key (SQLite IntegrityError,
+        # Postgres UniqueViolation) — not a `RepositoryError`, so it surfaced as a 503 and made
+        # *every* retry of this merge fail the same way. A colliding key cannot be preserved
+        # twice under one primary key, so first-write-wins: delete the source's colliding rows
+        # and keep the target's. That is deterministic (the account being merged into owns the
+        # replay), and a replay of the shared key returns the target's item.
+        self._execute(
+            "delete from idempotency_keys "
+            "where user_id = ? and exists ("
+            "  select 1 from idempotency_keys as target_key "
+            "  where target_key.user_id = ? "
+            "    and target_key.endpoint = idempotency_keys.endpoint "
+            "    and target_key.key = idempotency_keys.key)",
+            (str(anonymous_user_id), str(target_user_id)),
+        )
         for table in ("items", "assets", "jobs", "usage_events", "idempotency_keys"):
             self._execute(
                 f"update {table} set user_id = ? where user_id = ?",  # noqa: S608 - fixed names
@@ -2308,6 +2327,19 @@ class PostgresRepository:
             "select count(*) as n from items where user_id = %s", (str(anonymous_user_id),)
         )
         moved = int(rows[0]["n"]) if rows else 0
+        # Same first-write-wins rule as the SQLite twin: a key cannot be preserved twice under
+        # the (user_id, endpoint, key) primary key, so the source's colliding rows are deleted
+        # and the target's survive. Without this, the UPDATE below raised UniqueViolation (not
+        # a `RepositoryError`) and every retry of the merge failed with a 503.
+        self._execute(
+            "delete from idempotency_keys "
+            "where user_id = %s and exists ("
+            "  select 1 from idempotency_keys as target_key "
+            "  where target_key.user_id = %s "
+            "    and target_key.endpoint = idempotency_keys.endpoint "
+            "    and target_key.key = idempotency_keys.key)",
+            (str(anonymous_user_id), str(target_user_id)),
+        )
         for table in ("items", "assets", "jobs", "usage_events", "idempotency_keys"):
             self._execute(
                 f"update {table} set user_id = %s where user_id = %s",  # noqa: S608 - fixed names
