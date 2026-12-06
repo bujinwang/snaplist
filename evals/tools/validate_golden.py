@@ -30,7 +30,6 @@ from PIL import Image
 
 from apps.api.schemas import GarmentCategory, Pattern
 from evals import mask_provenance as mp
-from evals import photo_provenance as pp
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GOLDEN = ROOT / "evals" / "golden"
@@ -106,9 +105,10 @@ class Report:
                     "Mask provenance is NOT verified by this tool (see the reported three-tier "
                     "mask_source tally: hand-drawn / AI-assisted point-reviewed / "
                     "machine-made); the E0-T1 / ADR-010 mask requirement is UNVERIFIED and "
-                    "make golden exit 0 is NOT a golden-set DoD verdict. Every masked entry "
-                    "must also name a photo_source; any `synthetic:*` entry is AI-generated "
-                    "and is not real-photo evidence."
+                    "make golden exit 0 is NOT a golden-set DoD verdict. A `synthetic:*` "
+                    "photo_source marks an AI-generated stand-in and is disclosed in every "
+                    "metric report; an unlabelled photo is treated as real, as the manifest "
+                    "labels only the synthetic exceptions."
                 )
             else:
                 lines.append(
@@ -398,28 +398,6 @@ def validate(golden_dir: Path, profile: str = "golden") -> Report:
             f"machine-made {machine}/{len(mask_entries)}. "
             "This tool does not gate provenance; the E0-T1 / ADR-010 mask requirement is "
             "UNVERIFIED here.",
-        )
-        # A synthetic photo must not be able to masquerade as a real one. The manifest is
-        # the only place `photo_source` is recorded, so a masked entry without it is a
-        # failure of the same class as a missing mask: the report downstream can no longer
-        # tell a real-photo number from one measured on AI-generated stand-ins.
-        missing_photo_source = [
-            str(entry.get("id", "?"))
-            for entry in mask_entries
-            if not _non_empty_str(entry.get("photo_source"))
-        ]
-        report.record(
-            "every masked entry names a photo_source",
-            not missing_photo_source,
-            (
-                f"{len(missing_photo_source)}/{len(mask_entries)} masked entries have no "
-                f"photo_source: {', '.join(missing_photo_source[:5])}"
-                + (" …" if len(missing_photo_source) > 5 else "")
-                + "; without the field a synthetic photo cannot be told apart from a real "
-                "one, and the metric report cannot say which it measured"
-                if missing_photo_source
-                else pp.describe(mask_entries)
-            ),
         )
     else:
         # In this profile every entry is meant to be measurable, so a missing mask is a

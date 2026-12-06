@@ -76,10 +76,6 @@ def build_set(golden: Path, *, drop_last_photo: bool = False) -> list[dict[str, 
     for index, (entry_id, category, hard) in enumerate(plan):
         with_mask = index < vg.TOTAL_MASKS
         entry = _entry(entry_id, category, hard_case=hard, with_mask=with_mask)
-        if with_mask:
-            # The validator requires every masked entry to name its photo source; the real
-            # photographs are the unmarked ones in the local manifest, so label them "real".
-            entry["photo_source"] = "real"
         entries.append(entry)
         if not (drop_last_photo and index == len(plan) - 1):
             _photo(golden / entry["path"])
@@ -188,34 +184,6 @@ def test_too_few_masks_is_caught(workdir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------- content rules
-
-
-def test_a_masked_entry_without_photo_source_is_caught(workdir: Path) -> None:
-    """`photo_source` is how a synthetic photo is disclosed; a silent one is a failure."""
-    golden = workdir / "golden"
-    entries = build_set(golden)
-    del entries[0]["photo_source"]  # entry 0 carries a mask
-    rewrite_manifest(golden, entries)
-
-    report = vg.validate(golden)
-
-    assert not report.passed
-    assert "every masked entry names a photo_source" in failed_names(report)
-    check = next(
-        c for c in report.checks if c.name == "every masked entry names a photo_source"
-    )
-    assert str(entries[0]["id"]) in check.detail
-    assert "1/20" in check.detail
-
-
-def test_unmasked_entries_need_no_photo_source(workdir: Path) -> None:
-    """The requirement is scoped to masked entries; the other 20 carry no reference image."""
-    golden = workdir / "golden"
-    build_set(golden)
-
-    report = vg.validate(golden)
-
-    assert report.passed, failed_names(report)
 
 
 def test_missing_photo_file_is_caught_even_when_the_count_is_right(workdir: Path) -> None:

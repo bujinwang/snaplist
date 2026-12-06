@@ -118,9 +118,13 @@ class Measurement:
     n: int
     set_name: str
     note: str  # e.g. "mask source: …" plus one of the three ADR-010 provenance tiers
+    #: A short caveat that must travel INSIDE the cell, e.g. "10 synthetic". A note under the
+    #: table is easy to quote past; the number is what gets copied into a deck.
+    qualifier: str = ""
 
     def cell(self) -> str:
-        return f"{self.value:.4f} (n={self.n}, {self.set_name})"
+        caveat = f"; {self.qualifier}" if self.qualifier else ""
+        return f"{self.value:.4f} (n={self.n}, {self.set_name}{caveat})"
 
 
 def masked_set() -> Path | None:
@@ -354,11 +358,13 @@ def _measure_segmentation() -> tuple[Measurement | None, list[str]]:
             f"{verdict}; per-fixture IoU and the mask paths are in evals/reports/seglab.md "
             "(`python -m evals.tools.seg_iou --golden-dir evals/golden`)"
         )
+    synthetic = sum(count for name, count in pp.tally(rows).items() if name != pp.REAL)
     measurement = Measurement(
         value=stats["mean"],
         n=meta["n"],
         set_name="provisional" if "provisional" in golden.name else "golden",
         note=note,
+        qualifier=f"{synthetic} synthetic" if synthetic else "",
     )
     try:
         where = str(golden.relative_to(ROOT))
@@ -594,6 +600,12 @@ def _measure_attrs() -> tuple[dict[str, Measurement] | None, list[str]]:
             n=int(stats["n"]),
             set_name="evals/golden",
             note=note,
+            qualifier=(
+                f"{sum(count for name, count in pp.tally(rows).items() if name != pp.REAL)} "
+                "synthetic"
+                if any(name != pp.REAL for name in pp.tally(rows))
+                else ""
+            ),
         )
         for key in attrs_metric.METRIC_KEYS
     }

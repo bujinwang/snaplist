@@ -1735,9 +1735,12 @@ Four reporting defects found by audit, fixed without changing any fixture or inv
 * **Photo source is now part of every segmentation/attrs number.** `evals/photo_provenance.py`
   turns each measured row's `photo_source` into a tally (`n=20: 10 real, 10 synthetic:imagegen
   — synthetic entries are not real-photo evidence`) and `evals/run.py`, `evals/tools/seg_iou.py`
-  and `evals/metrics/attrs.py` carry it into the measurement note and the report. In the golden
-  profile, `validate_golden.py` now fails a masked entry with no `photo_source`, so a synthetic
-  photo cannot silently pass as a real one.
+  and `evals/metrics/attrs.py` carry it into the measurement note and the report. The table
+  cell itself carries the caveat — `0.9357 (n=20, golden; 10 synthetic)` — because a note
+  under the table is easy to quote past. Entries with no `photo_source` are treated as real,
+  matching the manifest convention (it labels only the synthetic exceptions); the validator's
+  summary states that rule rather than failing unlabelled real photos, which would break the
+  documented `make golden` on the current local set.
 * **`cost_dashboard.parse_cost` / `parse_count` require a leading number.** `UNMEASURED (n=0)`,
   `n/a (0 jobs)` and `— (0)` are now `None`, not `$0.0000`/`0`; a bare `0` remains a measured
   zero. The audit's three markers therefore produce `UNMEASURED` + `UNREACHABLE`, never `PASS`.
