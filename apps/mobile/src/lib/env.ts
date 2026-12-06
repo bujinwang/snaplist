@@ -11,6 +11,8 @@ import Constants from "expo-constants";
 
 interface ExtraConfig {
   apiBase?: string;
+  checkoutSuccessUrl?: string;
+  checkoutCancelUrl?: string;
   supabaseUrl?: string;
   supabaseAnonKey?: string;
 }
@@ -37,6 +39,8 @@ function str(value: unknown): string {
 
 export const config = {
   apiBase: str(extra.apiBase),
+  checkoutSuccessUrl: str(extra.checkoutSuccessUrl),
+  checkoutCancelUrl: str(extra.checkoutCancelUrl),
   supabaseUrl: str(extra.supabaseUrl),
   supabaseAnonKey: str(extra.supabaseAnonKey),
 };

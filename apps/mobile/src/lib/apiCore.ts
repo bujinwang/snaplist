@@ -423,6 +423,11 @@ export interface ApiClient {
     fieldsTouched?: number,
   ): Promise<ItemAttributes>;
   getUsage(): Promise<UsageResponse>;
+  createCheckout(input: {
+    plan: "starter" | "pro";
+    success_url: string;
+    cancel_url: string;
+  }, key: string): Promise<{ checkout_url: string; session_id: string }>;
   /**
    * `POST /v1/items/{id}/on-model`. Deliberately a real request in live mode: the server's 402
    * (plan) / 501 (not implemented) is the honest answer, and the client must not simulate a
@@ -507,6 +512,13 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
         `/v1/items/${encodeURIComponent(itemId)}/attributes`,
         { body: attributes, headers },
       );
+    },
+
+    createCheckout(input, key) {
+      return call<{ checkout_url: string; session_id: string }>("POST", "/v1/checkout", {
+        body: input,
+        headers: { "Idempotency-Key": key },
+      });
     },
 
     getUsage() {

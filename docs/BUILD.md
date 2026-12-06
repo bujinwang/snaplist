@@ -189,3 +189,12 @@ must contain those values.
 - `npx expo config --type public` **was** run here (it needs no network) and is the config
   proof, not a bundle proof.
 - CI was not changed; it runs the same mobile tests and `tsc`, so it does not exercise EAS.
+
+### Mobile checkout
+
+Set `STRIPE_CHECKOUT_SUCCESS_URL` and `STRIPE_CHECKOUT_CANCEL_URL` in the
+mobile build environment to the same merchant return pages configured on the API.
+Only these public URLs are copied into the app. With both URLs and `API_BASE`
+configured, Upgrade opens Stripe Checkout for a free account. The app reads
+the plan from the API when it returns to the foreground. Configure these URLs
+only for distributions where external checkout is enabled.

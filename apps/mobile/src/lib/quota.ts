@@ -134,17 +134,13 @@ export function quotaSummaryLine(quota: QuotaInfo | null): string {
 export type PaywallTriggerId = "upload_4th" | "on_model" | "export_limit";
 
 export interface PaywallUpgradeMode {
-  /** False in live mode: there is no checkout, so Upgrade must not grant anything. */
+  /** Live builds enable checkout when both return URLs are configured. */
   upgradeEnabled: boolean;
   upgradeLabel: string;
 }
 
-/**
- * Live mode has no subscription flow. The button says so and is disabled rather than silently
- * pretending to have upgraded the seller; mock mode keeps the demo funnel.
- */
-export function paywallUpgradeMode(live: boolean): PaywallUpgradeMode {
-  return live
+export function paywallUpgradeMode(live: boolean, checkoutEnabled = false): PaywallUpgradeMode {
+  return live && !checkoutEnabled
     ? { upgradeEnabled: false, upgradeLabel: "Subscriptions aren't live yet" }
     : { upgradeEnabled: true, upgradeLabel: "Upgrade to Pro" };
 }
@@ -164,11 +160,12 @@ export function paywallCopy(
   trigger: PaywallTriggerId,
   quota: QuotaInfo | null,
   live: boolean,
+  checkoutEnabled = false,
 ): PaywallCopy {
-  const upgrade = paywallUpgradeMode(live);
+  const upgrade = paywallUpgradeMode(live, checkoutEnabled);
   const limitLine = quotaSummaryLine(quota);
   const hasLimit = quota !== null && quota.limit !== null;
-  const liveTail = " Subscriptions aren't live yet.";
+  const liveTail = checkoutEnabled ? "" : " Subscriptions aren't live yet.";
   const mockTail = " Upgrade to keep going.";
 
   switch (trigger) {

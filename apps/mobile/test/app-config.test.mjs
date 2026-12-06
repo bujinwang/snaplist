@@ -21,7 +21,8 @@ const appJson = require("../app.json");
 const appConfig = require("../app.config.js");
 const { ENV_NAMES } = require("../config/extra.js");
 
-const ENV_VARS = ["API_BASE", "SUPABASE_URL", "SUPABASE_ANON_KEY"];
+const ENV_VARS = ["API_BASE", "SUPABASE_URL", "SUPABASE_ANON_KEY",
+  "STRIPE_CHECKOUT_SUCCESS_URL", "STRIPE_CHECKOUT_CANCEL_URL"];
 
 /**
  * Run `fn` with exactly the given values for the three config env vars.
@@ -143,4 +144,13 @@ test("envVariableNamesMatchTheDocumentedContract", () => {
     supabaseUrl: "SUPABASE_URL",
     supabaseAnonKey: "SUPABASE_ANON_KEY",
   });
+});
+
+test("checkout uses the merchant return URLs only when both are configured", () => {
+  const ok = "https://seller.example/paid";
+  const cancel = "https://seller.example/cancel";
+  assert.equal(resolveFor({ STRIPE_CHECKOUT_SUCCESS_URL: ok }).checkoutSuccessUrl, undefined);
+  const config = resolveFor({ STRIPE_CHECKOUT_SUCCESS_URL: ok, STRIPE_CHECKOUT_CANCEL_URL: cancel });
+  assert.equal(config.checkoutSuccessUrl, ok);
+  assert.equal(config.checkoutCancelUrl, cancel);
 });

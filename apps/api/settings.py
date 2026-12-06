@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     # Stripe (E8)
     stripe_secret: str = ""
     stripe_webhook_secret: str = ""
+    stripe_price_starter: str = ""
+    stripe_price_pro: str = ""
+    stripe_checkout_success_url: str = ""
+    stripe_checkout_cancel_url: str = ""
 
     # Model providers (E2/E3/E4) — used by packages/vision, read here only for /readyz reporting
     fashn_api_key: str = ""
@@ -84,6 +88,11 @@ class Settings(BaseSettings):
             "supabase_url",
             "supabase_service_key",
             "stripe_secret",
+            "stripe_webhook_secret",
+            "stripe_price_starter",
+            "stripe_price_pro",
+            "stripe_checkout_success_url",
+            "stripe_checkout_cancel_url",
             "fashn_api_key",
             "modal_token_id",
             "modal_token_secret",
