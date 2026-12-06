@@ -51,7 +51,7 @@ import numpy as np
 from PIL import Image
 
 from packages.vision import StageNotImplemented
-from packages.vision.asset_pack import alpha_for_canvas, cutout_png
+from packages.vision.asset_pack import cutout_png
 from packages.vision.attrs import (
     AttributeExtractionFailed,
     AttributesUnavailable,
@@ -153,7 +153,9 @@ def main(argv: list[str] | None = None) -> int:
 
     mt = matte(photo, seg.mask_png)
     rect = rectify(photo, mt.alpha_png, args.category)
-    alpha_for_flat = alpha_for_canvas(mt.alpha_png, rect.flat_png)
+    # The alpha that belongs with the flat-lay is the one rectify warped onto the same canvas.
+    # Do NOT resize the photo-space matte: that geometry does not line up with the warped garment.
+    alpha_for_flat = rect.alpha_flat_png
 
     sdxl_tuning = {
         "steps": args.sdxl_steps,
