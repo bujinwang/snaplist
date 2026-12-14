@@ -25,6 +25,8 @@ Rules enforced by the machinery in attrs_adapters/base.py (docs/CONTRACTS.md §4
   * fill `confidence` per field and list sub-threshold fields in `needs_review`
   * a schema-violating VLM response is retried exactly once, then fails the job as
     `low_confidence` (never `internal` — that would hide a provider problem as our bug)
+  * a schema-valid response in which EVERY field is below the publish floor is also a
+    `low_confidence` failure, not a measured result stored with all fields in `needs_review`
 
 Import policy: this module imports NO provider SDK. `get_extractor()` resolves an adapter by
 name through importlib, and the adapter imports its own HTTP client lazily at call time.

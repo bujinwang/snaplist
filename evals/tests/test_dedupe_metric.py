@@ -8,8 +8,8 @@ What is pinned here:
   the false-merge count and the rate against those rows;
 * `dedupe.md` contains every pair verdict and states why the denominator is `n_distinct`, not
   `n_pairs`;
-* the harness row is keyed exactly `dedupe false-merge rate` with `n=n_pairs` and
-  `set_name="fixtures/dedupe"`;
+* the harness row is keyed exactly `dedupe false-merge rate` with `n=n_distinct` (the
+  rate's denominator) and `set_name="fixtures/dedupe"`;
 * a missing fixture manifest returns UNMEASURED with a reason instead of a number;
 * no socket is opened anywhere in this path.
 """
@@ -182,7 +182,7 @@ def test_harness_dedupe_measurement_uses_the_real_fixture() -> None:
     measurement, notes = run_mod._measure_dedupe()
 
     assert isinstance(measurement, Measurement)
-    assert measurement.n == 20
+    assert measurement.n == 10, "n must be the rate's denominator (n_distinct), not n_pairs"
     assert measurement.set_name == "fixtures/dedupe"
     assert measurement.value == pytest.approx(0.0)
     assert "run_fixture" in measurement.note
@@ -191,7 +191,7 @@ def test_harness_dedupe_measurement_uses_the_real_fixture() -> None:
     assert any("measured on fixtures/dedupe" in note for note in notes)
 
     report = render("vision", measured={"dedupe false-merge rate": measurement}, notes=notes)
-    assert "0.0000 (n=20, fixtures/dedupe)" in report
+    assert "0.0000 (n=10, fixtures/dedupe)" in report
 
 
 def test_missing_fixture_manifest_returns_unmeasured_with_a_reason(

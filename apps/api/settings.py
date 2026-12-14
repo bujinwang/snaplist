@@ -31,6 +31,12 @@ def _env(name: str, default: Any) -> Any:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    # The default exists so a bare checkout (`make test`, `make dev`) runs with an empty
+    # `.env`; it is **not** proof that this process is a laptop. `auth.resolve_auth_mode`
+    # enters local-dev mode only when `ENV` was explicitly supplied (environment, `.env`, or a
+    # constructor keyword) or when no cloud credential is configured at all. A deployment with
+    # Supabase/Stripe/FASHN/Modal keys but a forgotten `ENV` gets 503, never an unverified
+    # `X-SnapList-User-Id`. See docs/RUNBOOK.md §1.
     env: str = "local"
     log_level: str = "info"
 

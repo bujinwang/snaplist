@@ -27,7 +27,11 @@
 5. composite onto the `#F2F1EE` backdrop, adding a **contact shadow** on the backdrop beneath the
    garment (subtle, deterministic, and zeroed wherever the warped alpha is positive, so it never
    darkens a garment pixel), then encode an sRGB PNG with long edge pinned by `canonical_size`
-   (≤ 1600px per BRIEF.md).
+   (≤ 1600px per BRIEF.md);
+6. encode that same warped alpha as an 8-bit `L` PNG (`RectifyResult.alpha_flat_png`). It is on
+   the flat-lay canvas in the flat-lay geometry because it came from the same inverse map. The
+   pipeline and CLI hand it to `prettify` directly — resizing the photo-space alpha instead was
+   the bug where the mask and the garment sat in different geometries.
 
 **On the SSIM number.** `evals/metrics/rectify.py` (defined by
 `docs/ADR-011-rectify-ssim-semantics.md`) compares the output against a reference re-rendered
@@ -140,6 +144,12 @@ class RectifyResult:
     flat_png: bytes  # canonical flat-lay, sRGB, <=1600px
     homography: tuple[float, ...]  # 9 values, row-major — kept for debugging/eval overlays
     meta: StageMeta
+    # The alpha WARPED onto the same canvas as `flat_png`, produced by the same inverse mapping
+    # and bilinear resample (`L` mode, 8-bit, exact canvas size). Consumers must pass this to
+    # `prettify`; resizing the photo-space alpha instead puts the mask in a different geometry.
+    # Defaults to empty only so test doubles that predate the field still construct a result; the
+    # real `rectify()` always fills it.
+    alpha_flat_png: bytes = b""
 
 
 # ---------------------------------------------------------------------------------------
@@ -382,7 +392,9 @@ def rectify(
     Offline, deterministic, no model: the homography is solved from a quadrilateral estimated
     from the alpha silhouette (see `estimate_quad`), every canvas pixel is inverse-mapped and
     bilinearly resampled, the result is composited onto the neutral backdrop, and a contact
-    shadow is added beneath the garment. Zero network calls.
+    shadow is added beneath the garment. The same inverse map also produces the canvas-sized
+    warped alpha (`RectifyResult.alpha_flat_png`), which is the mask callers must give
+    `prettify`. Zero network calls.
 
     `contact_shadow=False` produces the same image without the shadow. It exists so the tests
     (and an evaluator) can subtract the shadow's contribution exactly; the product path always
@@ -421,7 +433,11 @@ def rectify(
     garment = np.stack(
         [_bilinear(photo[:, :, ch], src_x, src_y) for ch in range(photo.shape[2])], axis=-1
     )
-    alpha_soft = np.clip(_bilinear(alpha.astype(np.float64), src_x, src_y), 0.0, 255.0) / 255.0
+    # The warped alpha is resampled by the SAME inverse mapping as the garment, so it lives on
+    # the canvas in the same geometry. Emitting it here is what lets callers hand `prettify` a
+    # mask that lines up with `flat_png`; there is no second resize anywhere.
+    alpha_warped = np.clip(_bilinear(alpha.astype(np.float64), src_x, src_y), 0.0, 255.0)
+    alpha_soft = alpha_warped / 255.0
 
     backdrop = np.array(BACKDROP_RGB, dtype=np.float64)
     garment_layer = garment * alpha_soft[..., None]
@@ -437,6 +453,7 @@ def rectify(
 
     flat = np.clip(garment_layer + backdrop_layer, 0.0, 255.0)
     flat_png = _encode_rgb(np.rint(flat).astype(np.uint8))
+    alpha_flat_png = _encode_l(np.rint(alpha_warped).astype(np.uint8))
 
     seconds = time.perf_counter() - started
     notes: dict[str, object] = {
@@ -459,7 +476,12 @@ def rectify(
         seconds=seconds,  # measured wall-clock; None would mean UNMEASURED
         notes=notes,
     )
-    return RectifyResult(flat_png=flat_png, homography=tuple(matrix), meta=meta)
+    return RectifyResult(
+        flat_png=flat_png,
+        homography=tuple(matrix),
+        meta=meta,
+        alpha_flat_png=alpha_flat_png,
+    )
 
 
 def _decode_rgb(image_bytes: bytes) -> np.ndarray:
@@ -755,6 +777,12 @@ def _bilinear(channel: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray
 
 
 def _encode_rgb(pixels: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    Image.fromarray(pixels).save(buffer, format="PNG", optimize=False)
+    return buffer.getvalue()
+
+
+def _encode_l(pixels: np.ndarray) -> bytes:
     buffer = io.BytesIO()
     Image.fromarray(pixels).save(buffer, format="PNG", optimize=False)
     return buffer.getvalue()

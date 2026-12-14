@@ -2397,3 +2397,140 @@ gone.
 **Verified 2026-12-02:** `cd apps/mobile && node --test test/*.test.mjs` → **154 tests, 154 pass,
 0 fail**; `npx tsc --noEmit` → exit 0. Not verified here: a live server round trip, the same
 limitation §22 records.
+
+## 24. Fix — 2026-12-06: merge no longer 503s on a shared idempotency key
+
+**Defect.** `merge_anonymous_account` re-pointed `idempotency_keys` with a blind
+`update ... set user_id = ? where user_id = ?`. That table's primary key is
+`(user_id, endpoint, key)`; when the anonymous account and the target both used the same
+`Idempotency-Key` on the create endpoint, the update collided and raised SQLite
+`IntegrityError` / Postgres `UniqueViolation`. Neither is a `RepositoryError`, so
+`apps/api/routers/account.py` answered 503, the transaction rolled back, and **every retry
+failed identically** — the anonymous rows could never merge.
+
+**Fix.** Before re-pointing, both backends now delete the source's rows whose
+`(endpoint, key)` already exists under the target. A colliding key cannot be preserved twice
+under one primary key, so this is first-write-wins: the target's row survives, deterministically,
+and a replay of the shared key returns the target's item. Source keys the target never used still
+move and still replay to the moved item. Also corrected the SQLite method's return annotation
+(`-> int` → `tuple[UUID, int]`) to match the Protocol and the Postgres twin.
+
+**Verified:** `ruff` clean. API suite: **456 passed / 1 skipped** (SQLite) and
+**697 passed / 4 skipped** with `SNAPLIST_TEST_PG` (both backends). New regression tests
+`test_merge_survives_a_shared_idempotency_key` and `test_merge_moves_non_colliding_idempotency_rows`
+run on both backends; mutation proof: removing the collision delete reproduces the exact
+`UNIQUE constraint failed: idempotency_keys.user_id, idempotency_keys.endpoint,
+idempotency_keys.key` and the test fails, then the fix was restored.
+
+
+## 25. Fix — 2026-12-06: exports sign asset keys instead of emitting them
+
+**The defect.** `POST /v1/exports` built its mapper payload with `record.path_for("prettified")`
+and `record.on_model_paths()`. Those return raw `assets.storage_path` **object keys**
+(`items/<user>/<item>/prettified.png`), not URLs. The bucket is private and every other read path
+signs at read time (`GET /v1/items` uses `storage.signed_asset_url(key, base_url=...)`), so a real
+pipeline item produced a CSV whose eBay `PicURL` was not fetchable. `CONTRACTS.md` §2 defines
+`prettified_url` as a signed storage URL.
+
+**The fix.** `apps/api/routers/exports.py` now signs each key with the request's storage backend
+and origin, the same way `GET /v1/items` does (`storage_of(request)` +
+`str(request.base_url).rstrip("/")`). A missing key remains `None` (never signed, never
+fabricated), and an on-model key the backend declines is dropped rather than emitted as null.
+The export response shape is unchanged.
+
+**Why the tests missed it.** `test_exports.py` seeded
+`storage_path="https://example.test/items/1/prettified.png"` — a URL the real writer never
+produces. The fixture now seeds a production-shaped key, and four new tests assert the JSON and
+`text/csv` bodies carry `…/v1/assets/items/<user>/<item>/prettified.png?exp=…&sig=<64-hex>`
+(including every `on_model_urls` entry), and that an item with no prettified asset is refused by
+name (`prettified_url`) with no fabricated or `None` URL in the CSV.
+
+**Verified 2026-12-06:** `ruff` clean; API suite **458 passed / 1 skipped** (SQLite) and
+**701 passed / 4 skipped** with `SNAPLIST_TEST_PG` (both backends). Mutation proof: reverting the
+payload to `record.path_for` / `record.on_model_paths()` made all four new tests fail, then
+restored.
+
+## 26. Security fix — 2026-12-06: an unset `ENV` no longer opens local-dev auth
+
+**The defect.** `Settings.env` defaults to `"local"`, and `resolve_auth_mode` used to return
+`AuthMode.LOCAL_DEV` for any local-looking `ENV` with no JWT source. A deployment that configured
+`SUPABASE_URL`/`SUPABASE_SERVICE_KEY` but forgot `ENV` *and* the JWT source therefore accepted
+`X-SnapList-User-Id: <any uuid>` with no verification. With local dev active,
+`POST /v1/account/merge` let a caller name any victim uuid as the merge source, moving that
+account's rows.
+
+**The fix (option b: keep the field, require an explicit choice).** `apps/api/auth.py` now returns
+`LOCAL_DEV` only when `ENV` was explicitly supplied (`"env" in settings.model_fields_set`, which
+covers the process environment, `.env`, and constructor keywords) or when no cloud credential is
+configured at all. Any configured Supabase/Stripe/FASHN/Modal credential with an unset `ENV` is
+`UNCONFIGURED` → 503 on every `/v1` route. The default stays `"local"` so `make dev`/`make test`
+still work with a truly empty config; explicit `ENV=local` remains the deliberate dev opt-in.
+`.env.example` and `docs/RUNBOOK.md` §1 document the new rule.
+
+**Verified:** `ruff` clean; API suite **464 passed / 1 skipped** (SQLite) and **703 passed / 4
+skipped** with `SNAPLIST_TEST_PG` set (PostgreSQL). Mutation proof: restoring the old
+`resolve_auth_mode` (`if settings.env.lower() in LOCAL_ENVS: LOCAL_DEV`) makes the new unset-ENV
+tests red — the app returns 200 and labels the response `local_dev` where 503 is required;
+restored. No existing auth test was weakened.
+
+## 27. Correction — 2026-12-06: the free-limit metric now commits, and replay keeps its key
+
+Two confirmed backend defects, fixed on `fix/quota-metric-and-replay`:
+
+1. **The free-tier metric was rolled back with every real rejection.** `usage.spend_one`
+   appended `free_tier_item_limit` and then raised `QuotaExceeded` from inside the create /
+   rerender `repository.transaction()`; the raise rolled the metric back, so the paywall funnel
+   only ever saw rows written by tests that called the primitive outside a transaction. The
+   append now lives in `usage.record_free_limit_hit`, called by both routers **after** the
+   transaction has unwound, in its own transaction, and only for `PlanTier.FREE`. `spend_one`
+   writes nothing on rejection. The primitive test in `test_usage.py` now pins the new split
+   (nothing from the raise, exactly one row from the helper), and a new API-level test drives
+   the real 4th create and a rerender rejection to 402 with one metric row each.
+2. **An idempotent create replay could sign a different upload key.** The replay path re-signed
+   from the current request body, so `image/jpeg` first and no body on retry produced
+   `.../source.jpg` then `.../source` — two keys for one item, with the first object orphaned
+   if the client uploaded to it. On replay the router now reads the item's stored `source`
+   asset and re-signs that exact key; only when no asset exists yet (nothing has been uploaded)
+   does it fall back to the request's content type. A new test uploads nothing but records the
+   source asset, replays the create with no body, and asserts the object path is unchanged.
+
+**Verified 2026-12-06:** `ruff` clean. API suite **456 passed / 1 skipped** (SQLite) and
+**697 passed / 4 skipped** with `SNAPLIST_TEST_PG` (SQLite + Postgres parametrization).
+Mutation proofs: restoring the old rollback behaviour makes the metric test fail
+`assert 0 == 1`; dropping the stored-asset lookup makes the replay test fail
+`.../source == .../source.jpg`. Both restored afterwards.
+
+## 28. Concurrency fix — 2026-12-06: the enqueue path is serialized per user on Postgres
+
+**The defect.** `usage.spend_one` reads the plan + `quota_units_used` and then appends
+`item_enqueued`; `create_item` reads the idempotency mapping and, on a miss, creates an item +
+job, spends, and stores the key. `PostgresRepository.transaction()` is READ COMMITTED and
+nothing locks the ledger, so two API processes (uvicorn `--workers N`, two replicas) can both
+read `used=2` against a free limit of 3 and both spend — ending at 4 — and two concurrent
+retries of one `Idempotency-Key` can both miss, both create, and the later store overwrites the
+key. SQLite was already safe: one connection, `begin immediate`, one `RLock`.
+
+**The fix.** `Repository.lock_user_for_write(user_id)` is a protocol method. `SqliteRepository`
+is a documented no-op (its transaction already serializes writers). `PostgresRepository` runs
+`select pg_advisory_xact_lock(hashtextextended(%s, 0))` inside the caller's transaction; the
+lock is released automatically on commit/rollback. Both `create_item` and `rerender_item` call
+it immediately after opening their transaction, before the idempotency lookup, so the quota
+read-check-write and the miss-create-store pair are serial per user. No schema change and no
+migration: advisory locks are cluster state, not table state. The lock is never held across the
+HTTP request or the post-commit upload-URL signing.
+
+**Proof.** `apps/api/tests/test_quota_concurrency_pg.py` builds two `PostgresRepository`
+instances (two connections), seeds free usage at `limit - 1`, and starts two threads through a
+`threading.Barrier`. The spend test asserts exactly one success, exactly one
+`QuotaExceeded`, and final used `== limit`. A short sleep is injected *inside* the ledger
+append (after the read) only to widen the real read-to-write window so the race is observable
+on every run; it does not create the window. A second test runs the router's create transaction
+on both connections with the same key and asserts one item/job, one spend, and identical
+`(item_id, job_id)` results.
+
+**Verified 2026-12-06:** `ruff` clean. API suite **473 passed / 3 skipped** (SQLite) and
+**723 passed / 4 skipped** with `SNAPLIST_TEST_PG` (SQLite + Postgres parametrization; the two
+new PG-only tests run, not skip). Mutation proof: replacing `PostgresRepository.
+lock_user_for_write`'s body with `return` makes both new tests fail deterministically
+(`AssertionError: ['spent', 'spent']` and two different `(item_id, job_id)` pairs); restored
+afterwards.

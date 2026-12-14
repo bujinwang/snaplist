@@ -45,6 +45,22 @@ case-insensitive on purpose (`SUPABASE_URL` == `supabase_url`). No secret has a 
 code — a missing secret yields `""`, and `/readyz` lists the names that are empty (never the
 values).
 
+**`ENV` is an explicit opt-in for local-dev auth.** `Settings.env` falls back to `"local"` so an
+empty `.env` works, but `apps/api/auth.py:resolve_auth_mode` does not treat that fallback as
+consent. Local-dev mode (the unverified `X-SnapList-User-Id` header) is active only when either
+
+* `ENV` was actually provided as `local`, `test`, or `development` (in the environment, `.env`,
+  or a `Settings(...)` keyword), **or**
+* no cloud credential is configured at all — a genuinely empty checkout, which is how
+  `make test` and `make dev` run.
+
+A deployment that sets `SUPABASE_URL`/`SUPABASE_SERVICE_KEY` (or Stripe/FASHN/Modal keys) but
+forgets `ENV` is treated as **ambiguous** and gets `503` with
+`x-snaplist-auth-mode: unconfigured` on every `/v1` route, rather than silently accepting any
+caller-declared uuid. This closes the `POST /v1/account/merge` path where a caller could name a
+victim as the merge source. If `/readyz` says `"auth_mode": "unconfigured"` on a deployment, set
+the JWT source (preferred) or set `ENV=local` deliberately for a disposable dev box.
+
 Check what is missing at any time:
 
 ```bash

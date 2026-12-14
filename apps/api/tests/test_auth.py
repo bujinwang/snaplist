@@ -26,6 +26,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
+from apps.api.auth import CLOUD_CREDENTIAL_FIELDS, AuthMode, resolve_auth_mode
 from apps.api.main import create_app
 from apps.api.repository import SqliteRepository
 from apps.api.settings import Settings
@@ -173,6 +174,96 @@ def test_production_without_a_secret_is_503() -> None:
         assert response.json()["error"]["code"] == "internal"
         # The refusal names the missing configuration, and nothing else.
         assert "SUPABASE_JWKS_URL" in response.json()["error"]["message"]
+    finally:
+        repository.close()
+
+
+# ---------------------------------------------------------------------------------------
+# Fail-safe: an unset ENV must not turn a configured deployment into local_dev
+# ---------------------------------------------------------------------------------------
+def _settings_without_env(**kwargs: object) -> Settings:
+    """Build Settings with ENV genuinely unset (no ambient env, no `.env` file)."""
+    return Settings(
+        _env_file=None,
+        supabase_jwt_secret="",
+        supabase_jwks_url="",
+        **kwargs,
+    )
+
+
+def test_unset_env_with_cloud_credentials_is_unconfigured_not_local_dev(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The audit's defect: Supabase configured, ENV forgotten → the header must not work."""
+    monkeypatch.delenv("ENV", raising=False)
+    settings = _settings_without_env(
+        supabase_url="https://project.supabase.co",
+        supabase_service_key="service-role-key",
+    )
+    assert "env" not in settings.model_fields_set, "the test must exercise a truly unset ENV"
+    assert resolve_auth_mode(settings) is AuthMode.UNCONFIGURED
+
+    repository = SqliteRepository(":memory:")
+    try:
+        client = TestClient(create_app(repository=repository, settings=settings))
+        response = client.get("/v1/usage", headers={"x-snaplist-user-id": str(USER)})
+        assert response.status_code == 503, response.text
+        assert response.headers["x-snaplist-auth-mode"] == "unconfigured"
+        assert response.json()["error"]["code"] == "internal"
+        readyz = client.get("/readyz").json()
+        assert readyz["auth_mode"] == "unconfigured"
+        assert readyz["unverified_identity"] is False
+    finally:
+        repository.close()
+
+
+@pytest.mark.parametrize("credential", CLOUD_CREDENTIAL_FIELDS)
+def test_any_cloud_credential_without_env_is_unconfigured(
+    monkeypatch: pytest.MonkeyPatch, credential: str
+) -> None:
+    """One configured hosted service is enough to make a missing ENV ambiguous."""
+    monkeypatch.delenv("ENV", raising=False)
+    settings = _settings_without_env(**{credential: "configured"})
+    assert resolve_auth_mode(settings) is AuthMode.UNCONFIGURED
+
+
+def test_explicit_env_local_still_allows_local_dev_with_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The opt-in is unchanged: an operator who *says* ENV=local keeps the dev stand-in."""
+    monkeypatch.delenv("ENV", raising=False)
+    settings = _settings_without_env(
+        env="local",
+        supabase_url="https://project.supabase.co",
+        supabase_service_key="service-role-key",
+    )
+    assert resolve_auth_mode(settings) is AuthMode.LOCAL_DEV
+
+    repository = SqliteRepository(":memory:")
+    try:
+        client = TestClient(create_app(repository=repository, settings=settings))
+        response = client.get("/v1/usage", headers={"x-snaplist-user-id": str(USER)})
+        assert response.status_code == 200, response.text
+        assert response.headers["x-snaplist-auth-mode"] == "local_dev"
+    finally:
+        repository.close()
+
+
+def test_no_credentials_at_all_without_env_keeps_local_dev(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty checkout (`make test`, `make dev`) must keep working with no ENV."""
+    monkeypatch.delenv("ENV", raising=False)
+    empty = {field: "" for field in CLOUD_CREDENTIAL_FIELDS}
+    settings = _settings_without_env(**empty)
+    assert "env" not in settings.model_fields_set
+    assert resolve_auth_mode(settings) is AuthMode.LOCAL_DEV
+
+    repository = SqliteRepository(":memory:")
+    try:
+        client = TestClient(create_app(repository=repository, settings=settings))
+        response = client.get("/v1/usage", headers={"x-snaplist-user-id": str(USER)})
+        assert response.status_code == 200, response.text
     finally:
         repository.close()
 

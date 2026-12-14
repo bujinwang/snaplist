@@ -28,9 +28,11 @@ Exit codes (three, and the third is why this is not a decorative report):
 
 The expected format of `evals/reports/cost.md` is a Markdown table with a `$/item` column, a
 stage column (`E1`/`E2`/`E3`, or a stage name such as `prettify`) and optionally a sample-count
-column (`n`, `samples`). Anything else in the file is ignored. A cell may be `$0.0042`,
-`` `0.0042` `` or `0.0042`; `UNMEASURED`, `n/a`, `—`, `-` and an empty cell all parse as "not a
-number", which is a first-class value here rather than an error.
+column (`n`, `samples`). Anything else in the file is ignored. A cost cell may be `$0.0042`,
+`` `0.0042` `` or `0.0042 (±0.0003)`, and must **start** with the number: `UNMEASURED (n=0)`,
+`n/a (0 jobs)` and `— (0)` all parse as "not a number" even though they contain a digit, which
+is a first-class value here rather than an error. A bare `0` is a measured zero; a leading
+non-numeric token never is.
 """
 
 from __future__ import annotations
@@ -123,7 +125,12 @@ STAGE_ALIASES: dict[str, str] = {
 }
 
 STAGE_KEY_RE = re.compile(r"^(e[1-4])\b")
-NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+#: A measured cost cell must START with a number (after `$`/spaces are stripped). Searching
+#: anywhere in the cell is how `UNMEASURED (n=0)` became `$0.0000`: the `0` inside a sample
+#: count is not a price. `0.0042 (±0.0003)` still matches at position 0.
+LEADING_NUMBER_RE = re.compile(r"^(\d+(?:\.\d+)?)")
+#: Same rule for the sample-count column: `UNMEASURED (n=0)` is unmeasured, a bare `0` is 0.
+LEADING_COUNT_RE = re.compile(r"^(\d+)")
 SEPARATOR_RE = re.compile(r"^:?-{2,}:?$")
 
 
@@ -215,8 +222,13 @@ def normalise_stage(cell: str) -> str | None:
 def parse_cost(cell: str) -> float | None:
     """`$0.0042`, ``` `0.0042` ``` and `0.0042 (± ...)` -> a float. Everything else -> `None`.
 
-    Returns `None` for `UNMEASURED`, `n/a`, `—`, `-`, an empty cell, and anything that is not a
-    number at all. `None` is the honest value for all of those, and the caller prints the cell
+    The cell must **start** with a number once `$`, commas and the surrounding Markdown are
+    stripped. A leading word, dash, question mark or parenthesis makes the cell unmeasured
+    even when it contains digits later: ``UNMEASURED (n=0)``, ``n/a (0 jobs)`` and ``— (0)``
+    are not `$0.0000` — treating them as zero is a silent PASS. A bare `0` *is* a measurement
+    of zero, and `0.0042 (±0.0003)` keeps working because the number is first.
+
+    `None` is the honest value for every unmeasured form, and the caller prints the cell
     verbatim next to it so nothing is lost.
     """
     text = cell.strip().strip("`*_ ").strip()
@@ -225,23 +237,33 @@ def parse_cost(cell: str) -> float | None:
     cleaned = text.replace("$", "").replace(",", "").strip()
     if cleaned.lower() in {"unmeasured", "n/a", "na", "none", "tbd", "?", "-", "—", "–"}:
         return None
-    match = NUMBER_RE.search(cleaned)
+    match = LEADING_NUMBER_RE.match(cleaned)
     if match is None:
         return None
     try:
-        value = float(match.group(0))
+        value = float(match.group(1))
     except ValueError:
         return None
     return value if value >= 0 else None
 
 
 def parse_count(cell: str) -> int | None:
-    """Sample count, or `None`. A count of `0` is kept as `0` — it is a measurement of nothing."""
-    digits = re.search(r"\d+", cell.replace(",", ""))
-    if digits is None:
+    """Sample count, or `None`. A count of `0` is kept as `0` — it is a measurement of nothing.
+
+    Like `parse_cost`, the cell must start with the digits: ``UNMEASURED (n=0)`` and
+    ``n/a (0 jobs)`` are `None`, not `0`.
+    """
+    text = cell.strip().strip("`*_ ").strip()
+    if not text:
+        return None
+    cleaned = text.replace(",", "").strip()
+    if cleaned.lower() in {"unmeasured", "n/a", "na", "none", "tbd", "?", "-", "—", "–"}:
+        return None
+    match = LEADING_COUNT_RE.match(cleaned)
+    if match is None:
         return None
     try:
-        return int(digits.group(0))
+        return int(match.group(1))
     except ValueError:
         return None
 

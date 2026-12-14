@@ -197,20 +197,43 @@ def test_free_plan_raises_at_the_ceiling(repository: Repository) -> None:
 
 
 def test_hitting_the_free_ceiling_is_recorded_as_a_metric(repository: Repository) -> None:
-    """The paywall funnel needs to know how many sellers reached the wall, not just that one did."""
+    """The paywall funnel needs to know how many sellers reached the wall, not just that one did.
+
+    The primitive must NOT write the row: `spend_one` runs inside the enqueue transaction, and
+    raising rolls that transaction back. The router calls `record_free_limit_hit` afterwards,
+    in its own transaction. This pins both halves and that the hit is counted exactly once.
+    """
     limits = usage.limits_from_settings()
     for _ in range(3):
         _spend(repository, FREE_USER, limits)
 
     item = repository.create_item(user_id=FREE_USER)
     job = repository.create_job(item_id=item.id, user_id=FREE_USER, kind=JobKind.FULL)
-    with pytest.raises(usage.QuotaExceeded):
-        usage.spend_one(repository, FREE_USER, job_id=job.id, item_id=item.id, limits=limits)
+    with pytest.raises(usage.QuotaExceeded) as excinfo:
+        with repository.transaction():
+            usage.spend_one(repository, FREE_USER, job_id=job.id, item_id=item.id, limits=limits)
 
     start, end = usage.period_for()
-    assert (
-        repository.count_events(
+
+    def hits() -> int:
+        return repository.count_events(
             FREE_USER, usage.EVENT_FREE_TIER_ITEM_LIMIT, start=start, end=end
         )
-        == 1
+
+    assert hits() == 0, "the raise aborts the enqueue transaction; nothing survives from in there"
+
+    rejected = excinfo.value
+    assert usage.record_free_limit_hit(
+        repository,
+        FREE_USER,
+        plan=rejected.plan,
+        limit=rejected.limit,
+        used=rejected.used,
     )
+    assert hits() == 1, "one rejection, one metric row — never two"
+
+    # Starter/Pro have no monthly wall here, so they must not pollute the free-limit metric.
+    assert not usage.record_free_limit_hit(
+        repository, FREE_USER, plan=PlanTier.PRO, limit=400, used=400
+    )
+    assert hits() == 1

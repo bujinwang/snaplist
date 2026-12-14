@@ -17,10 +17,14 @@ What it does, in order:
 4. Write predictions + metadata to `evals/reports/attrs_predictions.json`. No photo bytes, no
    base64, no API key, no authenticated URL fragment, and no secret substring in any error text.
 
-Failure policy: one photo failing (transport error, schema violation, `AttributesUnavailable`)
-does NOT abort the batch. It is recorded as `status=failed` with `error_type` +
-`error_message`, and `evals/metrics/attrs.py` counts that entry in `n` as a MISS on all four
-fields. Nothing is skipped to flatter an accuracy.
+Failure policy: one photo failing (transport error, schema violation, `AttributesUnavailable`,
+or every field below the publish floor) does NOT abort the batch. `AttributeExtractionFailed`
+covers both the schema-after-repair case and the all-below-floor case (CONTRACTS §4); the
+adapter raises it before returning, so it lands here. It is recorded as `status=failed` with
+`error_type` + `error_message` and all four prediction fields `None` — never as `measured`,
+because there is no prediction to score. `evals/metrics/attrs.py` counts that entry in `n` as
+a MISS on all four fields. Nothing is skipped to flatter an accuracy, and nothing is fabricated
+to appear measurable.
 
 Retry policy, stated so token totals cannot be misleading: the http adapter already performs
 EXACTLY ONE schema-repair retry and sums `prompt_tokens` / `completion_tokens` across both

@@ -181,6 +181,52 @@ def test_rectify_is_deterministic() -> None:
     assert first.homography == second.homography
 
 
+def test_flat_lay_and_warped_alpha_share_the_canvas_geometry() -> None:
+    """The mask must sit exactly where the warped garment sits.
+
+    Regression test for the production defect: `rectify()` used to return only `flat_png`, so the
+    callers resized the *photo-space* alpha to the canvas. The flat-lay's bbox is warped to fill
+    the canvas, but the resized mask stayed at the bbox's photo location — measured IoU ≈ 0.33.
+    The fixture's garment is deliberately off-centre (left/top of the photo), which makes the two
+    geometries disagree maximally. `alpha_flat_png` comes from the same inverse map as the
+    flat-lay, so both describe the same region.
+    """
+    photo, alpha = garment_fixture(size=(200, 160), box=(40, 30, 150, 120))
+    result = rectify(photo, alpha, "top")
+
+    flat = np.asarray(Image.open(io.BytesIO(result.flat_png)).convert("RGB"))
+    warped = np.asarray(Image.open(io.BytesIO(result.alpha_flat_png)).convert("L"))
+    assert warped.shape == flat.shape[:2], "the warped alpha must be on the flat-lay canvas"
+
+    # "Where the flat-lay put the garment": pixels that differ from the neutral backdrop.
+    backdrop = np.array(BACKDROP_RGB, dtype=np.int16)
+    covered = np.any(np.abs(flat.astype(np.int16) - backdrop) > 16, axis=2)
+    mask = warped >= 128
+
+    intersection = int(np.logical_and(covered, mask).sum())
+    union = int(np.logical_or(covered, mask).sum())
+    iou = intersection / union
+    assert iou > 0.9, (
+        f"flat-lay and warped alpha disagree on where the garment is (IoU {iou:.3f}); "
+        "a resized photo-space alpha scores about 0.33"
+    )
+
+    # The two regions must also share their centroid and bounding box, not merely their area.
+    covered_ys, covered_xs = np.nonzero(covered)
+    mask_ys, mask_xs = np.nonzero(mask)
+    height, width = flat.shape[:2]
+    assert abs(float(mask_xs.mean()) - float(covered_xs.mean())) < 0.01 * width
+    assert abs(float(mask_ys.mean()) - float(covered_ys.mean())) < 0.01 * height
+    assert (int(mask_xs.min()), int(mask_ys.min())) == (
+        int(covered_xs.min()),
+        int(covered_ys.min()),
+    )
+    assert (int(mask_xs.max()), int(mask_ys.max())) == (
+        int(covered_xs.max()),
+        int(covered_ys.max()),
+    )
+
+
 def test_homography_maps_source_quad_onto_canvas_corners() -> None:
     """The returned homography must take the alpha bbox (its own quad source) exactly
     onto `target_rect` — checked in the forward direction, which is what `h` means.

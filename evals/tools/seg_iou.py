@@ -50,6 +50,7 @@ from PIL import Image
 
 from evals import git_sha
 from evals import mask_provenance as mp
+from evals import photo_provenance as pp
 from evals.mask_provenance import ReviewState
 from packages.vision.runtime import probe
 from packages.vision.segment import segment
@@ -196,6 +197,10 @@ def run(golden_dir: Path) -> tuple[list[dict], dict]:
                 "pred_only_px": int(((predicted >= 128) & ~(reference >= 128)).sum()),
                 "ref_px": int((reference >= 128).sum()),
                 "mask_source": entry.get("mask_source", "unspecified"),
+                # Carried through so every report can state whether the photos behind the
+                # number are real or AI-generated (`synthetic:imagegen`): a mixed mean is
+                # not real-photo evidence, and the caveat must travel with the rows.
+                "photo_source": entry.get("photo_source"),
                 "mask": mask_rel,
             }
         )
@@ -317,6 +322,11 @@ def render(
     else:
         mask_line = f"{tier_parts[0]} — **AI-assisted point-reviewed**"
     lines += [f"Masks: {mask_line}.", ""]
+    # The photo source is a property of the scored rows, not of the directory: the golden set
+    # mixes 10 real web-sourced photos with 10 AI-generated stand-ins, and a mean over both is
+    # not real-photo performance. The sentence (and its caveat) travels directly above the
+    # table so the number is never quoted without it.
+    lines += [f"Photo source: {pp.describe(rows)}.", ""]
 
     if "provisional" in golden_dir.name:
         lines += [

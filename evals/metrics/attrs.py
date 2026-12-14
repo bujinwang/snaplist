@@ -54,6 +54,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from evals import photo_provenance as pp
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PREDICTIONS = ROOT / "evals" / "reports" / "attrs_predictions.json"
 DEFAULT_MANIFEST = ROOT / "evals" / "golden" / "manifest.json"
@@ -290,6 +292,7 @@ def run(predictions_path: Path, manifest_path: Path) -> tuple[list[dict], dict]:
         rows.append(
             {
                 "id": rid,
+                "photo_source": entry.get("photo_source"),
                 "status": status,
                 "ground_truth": ground_truth,
                 "predicted": predicted,
@@ -441,6 +444,7 @@ def render(rows: list[dict], meta: dict, stats: dict) -> str:
         f"- provider / model: `{meta['provider']}` / `{meta['model']}`",
         f"- n = {n} — EVERY manifest entry; failed entries stay in the denominator",
         f"- n_measured = {stats['n_measured']} · n_failed = {stats['n_failed']}",
+        f"- photo source: {pp.describe(rows)}",
         f"- tokens: prompt = {prompt_tokens}, completion = {completion_tokens}, "
         f"total = {prompt_tokens + completion_tokens}",
         f"- provider seconds (sum of per-photo round trips) = "

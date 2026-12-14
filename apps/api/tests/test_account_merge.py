@@ -61,6 +61,53 @@ def test_merge_moves_items_and_records_the_target(client: TestClient) -> None:
     )
 
 
+def test_merge_survives_a_shared_idempotency_key(client: TestClient) -> None:
+    """Both accounts using the same `Idempotency-Key` must not brick the merge.
+
+    `idempotency_keys` is keyed on `(user_id, endpoint, key)`, so re-pointing the source's row
+    onto a target that already used the same key/endpoint violated the primary key. That raised
+    a bare `IntegrityError`/`UniqueViolation` (not `RepositoryError`), the transaction rolled
+    back, and the API answered 503 — on every retry. The merge now deletes the source's
+    colliding rows first (first-write-wins), so it succeeds and the target's row survives.
+    """
+    key = {"idempotency-key": "shared-upload-attempt-1"}
+    target_headers = {"x-snaplist-user-id": str(ACCOUNT)}
+    anon_ids = create_item(client, {**_anon_headers(), **key}, filename="anon.jpg")
+    account_ids = create_item(client, {**target_headers, **key}, filename="account.jpg")
+    assert anon_ids["item_id"] != account_ids["item_id"]
+
+    response = _merge(client)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"merged_into": str(ACCOUNT), "items_moved": 1}
+
+    # Both items now belong to the account...
+    for item_id in (anon_ids["item_id"], account_ids["item_id"]):
+        assert client.get(f"/v1/items/{item_id}", headers=target_headers).status_code == 200
+
+    # ...and the shared key replays to the *target's* item: its idempotency row was kept, the
+    # source's colliding one was dropped. First-write-wins is deterministic.
+    replay = client.post("/v1/items", headers={**target_headers, **key}, json={})
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["item_id"] == account_ids["item_id"]
+    assert replay.json()["job_id"] == account_ids["job_id"]
+
+
+def test_merge_moves_non_colliding_idempotency_rows(client: TestClient) -> None:
+    """A source key the target never used still moves, so replaying it finds the moved item."""
+    anon_key = {"idempotency-key": "anon-only-key-1"}
+    anon_ids = create_item(client, {**_anon_headers(), **anon_key}, filename="anon.jpg")
+
+    assert _merge(client).status_code == 200
+
+    replay = client.post(
+        "/v1/items",
+        headers={"x-snaplist-user-id": str(ACCOUNT), **anon_key},
+        json={},
+    )
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["item_id"] == anon_ids["item_id"]
+
+
 def test_merge_moves_usage_and_does_not_refund_quota(client: TestClient) -> None:
     create_item(client, _anon_headers(), filename="a.jpg")
     create_item(client, _anon_headers(), filename="b.jpg")

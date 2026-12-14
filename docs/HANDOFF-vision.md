@@ -1727,3 +1727,78 @@ markers in `StageMeta.notes`.
 * **Limitation.** The hull is over all garment pixels, so a disconnected silhouette (detached
   accessory, far-apart trouser legs) is treated as one convex blob and the quad spans the gap;
   the bbox fallback has the same blind spot. Neither is connectivity-aware.
+
+# Attribute floor fix (2026-12-06) — all fields below floor is `low_confidence`
+
+`AttributeExtractionFailed`'s docstring and CONTRACTS §4 both say "or all fields below floor",
+but `attrs_adapters/base.py` never enforced that half: a schema-valid response with
+`confidence={}` returned a normal `ExtractionOutcome`, the pipeline stored it as `done`, and
+`evals/tools/collect_attrs.py` recorded it as `measured`, so the accuracy metric scored an
+unusable extraction. `extract_from_response` now raises `AttributeExtractionFailed`
+(`reason_code="low_confidence"`, refunded by the pipeline) when NO field reaches
+`CONFIDENCE_FLOOR`. A partial result — at least one confident field — still returns normally,
+which is the intended `needs_review` path. The pipeline mapping was already correct and was not
+changed; the stub's deterministic all-zero output was not changed. The collector already had the
+vocabulary for this: the raise lands in its `status="failed"` branch with the four prediction
+fields `None`, and `evals/metrics/attrs.py` counts it as a MISS rather than scoring fabricated
+attributes. Verified with unit tests only (no live VLM call and provider calls mocked); the real
+provider's confidence distribution is still UNMEASURED.
+
+# Eval-report honesty addendum (2026-12-06)
+
+Four reporting defects found by audit, fixed without changing any fixture or inventing a number:
+
+* **Photo source is now part of every segmentation/attrs number.** `evals/photo_provenance.py`
+  turns each measured row's `photo_source` into a tally (`n=20: 10 real, 10 synthetic:imagegen
+  — synthetic entries are not real-photo evidence`) and `evals/run.py`, `evals/tools/seg_iou.py`
+  and `evals/metrics/attrs.py` carry it into the measurement note and the report. The table
+  cell itself carries the caveat — `0.9357 (n=20, golden; 10 synthetic)` — because a note
+  under the table is easy to quote past. Entries with no `photo_source` are treated as real,
+  matching the manifest convention (it labels only the synthetic exceptions); the validator's
+  summary states that rule rather than failing unlabelled real photos, which would break the
+  documented `make golden` on the current local set.
+* **`cost_dashboard.parse_cost` / `parse_count` require a leading number.** `UNMEASURED (n=0)`,
+  `n/a (0 jobs)` and `— (0)` are now `None`, not `$0.0000`/`0`; a bare `0` remains a measured
+  zero. The audit's three markers therefore produce `UNMEASURED` + `UNREACHABLE`, never `PASS`.
+* **Segmentation asks the backend `probe()` selected.** A BiRefNet-only machine is measured
+  instead of being refused for a missing `u2net.onnx`; both the measured note and the
+  `UNMEASURED` reason name the backend.
+* **Rectify/prettify/dedupe `n` is the count behind the number.** `Measurement.n` uses
+  `stats["n_measured"]` (rectify), `stats["n_ssim"]` (prettify) and `n_distinct` (dedupe,
+  the false-merge rate's denominator); when a case is excluded, the note says how many and why.
+
+Verified by `python -m pytest evals/tests infra/ci/gates/tests -q` and
+`python -m evals.run --suite vision`; two new tests were mutated red and restored before commit.
+
+# E2-T1 fix (2026-12-06) — the flat-lay and its alpha share one warp
+
+`rectify()` now returns `RectifyResult.alpha_flat_png`: the alpha resampled by the *same*
+inverse homography and bilinear sampler as `flat_png`, encoded as an 8-bit `L` PNG on the
+canonical canvas. The pipeline (`apps/api/jobs/pipeline.py`) and the CLI
+(`packages/vision/cli.py`) pass that alpha to `prettify` instead of resizing the photo-space
+matte onto the canvas.
+
+The defect this removes: the old path resized the matte with
+`PIL.Image.resize(flat_size, BILINEAR)`. The flat-lay's garment bbox is warped to fill the
+canvas, while the resized mask stayed where the bbox sat in the photo, so the two described
+different regions (audit-measured IoU ≈ 0.333). `prettify`'s wrinkle mask/fill then targeted
+the wrong region and the shipped `prettified.png` was only partly cleaned; `cutout.png` was
+unaffected. `alpha_for_canvas` now refuses a size mismatch with a `ValueError` that names
+`RectifyResult.alpha_flat_png` (the byte-for-byte same-size pass-through is unchanged), so a
+photo-space alpha can no longer be silently rescaled. New tests: an off-centre synthetic
+garment asserts flat-lay-vs-warped-alpha IoU > 0.9 (the resize scores ~0.31), and the pipeline
+asserts it hands `prettify` the warped alpha. Verified on synthetic images only; no model
+weights or accelerator were involved in this change.
+
+### Runtime probe: credentials are not a backend (2026-12-06)
+
+An audit found that `probe()` rule 2 selected `sam2_hosted` whenever `MODAL_TOKEN_ID` /
+`MODAL_TOKEN_SECRET` were set, while `segment()` refuses that backend unconditionally. Those
+credentials exist for the job worker (E5-T3) and CatVTON (E4-T2), so any deployment that set
+them for those purposes had its default vision path fail on every call.
+
+Fix: rule 2 now asks `segment.sam2_hosted_available()` whether the backend is **runnable** —
+the same correction rule 3 already made for BiRefNet — and falls through to a local backend
+with a note when it is not. The old test that pinned "credentials select hosted" now pins the
+opposite truth; a second test keeps the policy for a future implementation by forcing the
+stage to report it runnable.

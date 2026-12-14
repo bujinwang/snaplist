@@ -7,10 +7,12 @@ a real (in-memory) database — not against a mock of one.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi.testclient import TestClient
 
+from apps.api import usage
 from apps.api.tests.conftest import MISSING, create_item
 
 EPOCH_ANY_START = datetime(2000, 1, 1, tzinfo=UTC)
@@ -184,6 +186,74 @@ def test_free_plan_fourth_item_is_402_with_a_machine_readable_body(
     assert body["error"]["code"] == "quota_exceeded", "mobile keys its upsell sheet off this"
     assert body["error"]["details"] == {"plan": "free", "limit": "3", "used": "3"}
     assert body["error"]["message"] == "Free plan allows 3 items per month."
+
+
+def test_free_limit_rejection_commits_exactly_one_metric(
+    client: TestClient, headers_a: dict[str, str], repository
+) -> None:
+    """A real 402 must leave the metric behind, even though the enqueue transaction rolled back.
+
+    This is the API path, not the primitive: the 4th create raises inside the enqueue
+    transaction, so a metric appended there would vanish. Both the create and rerender call
+    sites share `usage.record_free_limit_hit`, and one rejection is one row.
+    """
+    first = create_item(client, headers_a, filename="0.jpg")
+    for index in range(1, 3):
+        create_item(client, headers_a, filename=f"{index}.jpg")
+
+    user = UUID(headers_a["x-snaplist-user-id"])
+
+    def hits() -> int:
+        return repository.count_events(
+            user,
+            usage.EVENT_FREE_TIER_ITEM_LIMIT,
+            start=EPOCH_ANY_START,
+            end=EPOCH_ANY_END,
+        )
+
+    fourth = client.post("/v1/items", headers=headers_a, json={"filename": "4th.jpg"})
+    assert fourth.status_code == 402, fourth.text
+    assert hits() == 1, "the 402's metric must commit after the enqueue transaction rolls back"
+
+    # rerender shares the helper; a rejection there is one more hit, not a duplicate.
+    rerender = client.post(f"/v1/items/{first['item_id']}/rerender", headers=headers_a)
+    assert rerender.status_code == 402, rerender.text
+    assert hits() == 2
+
+
+def test_idempotent_replay_signs_the_original_upload_key(
+    client: TestClient, headers_a: dict[str, str], repository
+) -> None:
+    """A retry of a create must not move the upload to a second object.
+
+    First create with `image/jpeg` signs `.../source.jpg`. Once those bytes land the source asset
+    records that key; a replay with no body must re-sign it rather than issuing `.../source`,
+    which would let the client upload twice and orphan the first object.
+    """
+    key = {"idempotency-key": "replay-upload-key-1"}
+    first = client.post(
+        "/v1/items",
+        headers={**headers_a, **key},
+        json={"filename": "a.jpg", "content_type": "image/jpeg"},
+    )
+    assert first.status_code == 202, first.text
+    original_path = urlparse(first.json()["upload_url"]).path
+    assert original_path.endswith("/source.jpg")
+
+    # The client PUTs its bytes to that URL; the route records the original object key.
+    repository.set_asset(
+        UUID(first.json()["item_id"]),
+        user_id=UUID(headers_a["x-snaplist-user-id"]),
+        kind="source",
+        storage_path=original_path.removeprefix("/v1/uploads/"),
+        byte_size=3,
+        meta={"sha256": "0" * 64},
+    )
+
+    second = client.post("/v1/items", headers={**headers_a, **key}, json={})
+    assert second.status_code == 202, second.text
+    assert second.json()["item_id"] == first.json()["item_id"]
+    assert urlparse(second.json()["upload_url"]).path == original_path
 
 
 def test_usage_reports_the_current_period_and_remaining_items(

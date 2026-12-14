@@ -40,9 +40,10 @@ from fastapi.responses import JSONResponse
 
 from apps.api import errors, exporters, usage, web
 from apps.api.auth import Caller, current_caller
-from apps.api.repository import Repository
+from apps.api.repository import ItemRecord, Repository
 from apps.api.responses import ExportBatchResponse, ExportedRowModel, RefusedRowModel
 from apps.api.schemas import ErrorResponse, ExportRequest, Marketplace
+from apps.api.storage import Storage, storage_of
 
 router = APIRouter(prefix="/v1", tags=["exports"])
 
@@ -56,6 +57,42 @@ CSV_MEDIA_TYPE = "text/csv; charset=utf-8"
 
 def _wants_csv(request: Request) -> bool:
     return "text/csv" in (request.headers.get("accept") or "").lower()
+
+
+def _base_url(request: Request) -> str:
+    """The origin the client used, matching `GET /v1/items` (`routers/items.py::_base_url`).
+
+    A signed URL is only fetchable from the host the client already reached; taking the origin
+    from the request keeps a LAN phone, a dev laptop and the deployed API correct without a
+    per-environment setting.
+    """
+    return str(request.base_url).rstrip("/")
+
+
+def _signed_export_urls(
+    record: ItemRecord, *, storage: Storage, base_url: str
+) -> tuple[str | None, list[str]]:
+    """Sign the asset keys the export needs, or leave a missing asset missing.
+
+    `assets.storage_path` holds an object key (`items/<user>/<item>/prettified.png`), not a
+    URL — the bucket is private, so the raw key in a CSV's `PicURL` is not fetchable by the
+    marketplace. Sign at export time, exactly as `GET /v1/items` does, so the TTL belongs to
+    this response and the row keeps its canonical key.
+
+    A missing key stays `None`, and an on-model key the backend declines (storage unconfigured)
+    is dropped rather than emitted as a null entry: an invented URL is worse than an empty
+    column, and `on_model_urls` is typed `list[str]` by the contract.
+    """
+    def sign(key: str | None) -> str | None:
+        return None if key is None else storage.signed_asset_url(key, base_url=base_url)
+
+    prettified_url = sign(record.path_for("prettified"))
+    on_model_urls: list[str] = []
+    for path in record.on_model_paths():
+        url = sign(path)
+        if url is not None:
+            on_model_urls.append(url)
+    return prettified_url, on_model_urls
 
 
 def _parse_prices(raw_prices: Any, item_ids: list[UUID]) -> dict[UUID, int]:
@@ -146,6 +183,9 @@ async def create_export(
     repository: Repository = web.repository_of(request)
     body, prices = await _parse_body(request)
 
+    storage = storage_of(request)
+    base_url = _base_url(request)
+
     records = []
     for item_id in body.item_ids:
         record = repository.get_item(item_id, user_id=caller.user_id)
@@ -153,14 +193,19 @@ async def create_export(
             # 404 rather than silently skipping: exporting a subset the seller did not ask for
             # is how a seller ends up listing three of four items.
             raise errors.not_found(f"No item {item_id} for this account.")
+        prettified_url, on_model_urls = _signed_export_urls(
+            record, storage=storage, base_url=base_url
+        )
         records.append(
             {
                 "item_id": record.id,
                 "attributes": (
                     record.attributes.model_dump(mode="json") if record.attributes else None
                 ),
-                "prettified_url": record.path_for("prettified"),
-                "on_model_urls": record.on_model_paths(),
+                # Signed object keys, never the raw `assets.storage_path` key: the bucket is
+                # private and a marketplace fetch of a key is a 404.
+                "prettified_url": prettified_url,
+                "on_model_urls": on_model_urls,
                 "price_cents": prices.get(item_id),
             }
         )
