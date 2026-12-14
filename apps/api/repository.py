@@ -398,6 +398,8 @@ class Repository(Protocol):
 
     def set_plan(self, user_id: UUID, plan: PlanTier) -> None: ...
 
+    def billing_schema_ready(self, *, live: bool = False) -> bool: ...
+
     def claim_stripe_event(self, event_id: str) -> bool: ...
 
     def get_paywall_variant(self, user_id: UUID) -> str: ...
@@ -1477,6 +1479,10 @@ class SqliteRepository:
         except ValueError:
             return PlanTier.FREE
 
+    def billing_schema_ready(self, *, live: bool = False) -> bool:
+        # The local mirror is initialized on startup and may be in memory.
+        return not live
+
     def claim_stripe_event(self, event_id: str) -> bool:
         return self._execute(
             "insert into stripe_webhook_receipts (event_id) values (?) "
@@ -2268,6 +2274,11 @@ class PostgresRepository:
             return PlanTier(rows[0]["plan"])
         except ValueError:
             return PlanTier.FREE
+
+    def billing_schema_ready(self, *, live: bool = False) -> bool:
+        from apps.api.billing_db import BILLING_SCHEMA_SQL
+
+        return bool(self._query(BILLING_SCHEMA_SQL))
 
     def claim_stripe_event(self, event_id: str) -> bool:
         return self._execute(

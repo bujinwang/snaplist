@@ -38,7 +38,9 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from apps.api import errors, web
+from apps.api.auth import AuthMode, resolve_auth_mode
 from apps.api.schemas import ErrorResponse, PlanTier
+from apps.api.stripe_prices import live_mode
 
 router = APIRouter(prefix="/v1", tags=["billing"])
 
@@ -239,6 +241,20 @@ async def stripe_webhook(request: Request) -> JSONResponse:
             details={"reason": "webhook_signature_invalid"},
         ) from exc
 
+    # A signed sandbox event must never change a live seller. Only the explicit
+    # local development mode supports offline webhook fixtures without a key.
+    live = False
+    if settings.stripe_secret:
+        live = live_mode(settings)
+        if event.get("livemode") is not live:
+            raise errors.bad_request("Stripe event mode does not match this deployment.")
+    elif resolve_auth_mode(settings) != AuthMode.LOCAL_DEV or event.get("livemode") is True:
+        raise errors.unavailable("Configure the Stripe key to verify the webhook mode.")
+
+    repository = web.repository_of(request)
+    if not repository.billing_schema_ready(live=live):
+        raise errors.unavailable("The billing database is not ready to record payments.")
+
     event_id = str(event["id"])
     event_type = str(event["type"])
     data = event.get("data")
@@ -249,7 +265,6 @@ async def stripe_webhook(request: Request) -> JSONResponse:
     metadata = _billing_metadata(event_type, obj)
     user_id = _resolve_user_id(event_type, obj, metadata)
     plan = _resolve_plan(event_type, obj, metadata)
-    repository = web.repository_of(request)
     with repository.transaction():
         if not repository.claim_stripe_event(event_id):
             return JSONResponse(content={"received": True, "replayed": True})

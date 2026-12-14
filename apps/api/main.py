@@ -2,7 +2,7 @@
 
 Scope of this build (see docs/HANDOFF-engineer.md for the honest list):
 
-* `/health`, `/readyz` — real, dependency-free, no credentials required
+* `/health` checks process health. `/readyz` includes the billing database check.
 * `/v1/items`, `/v1/jobs`, `/v1/exports`, `/v1/usage` — real, backed by a `Repository`
   (SQLite in this build, Supabase/Postgres when E5-T4/T5 land) and proof-tested for
   cross-user isolation and quota behaviour
@@ -28,7 +28,7 @@ from fastapi import FastAPI, Request
 from apps.api import errors
 from apps.api.auth import AUTH_MODE_HEADER, resolve_auth_mode
 from apps.api.ratelimit import EventRateLimiter
-from apps.api.repository import Repository, build_repository
+from apps.api.repository import PostgresRepository, Repository, build_repository
 from apps.api.routers import account as account_router
 from apps.api.routers import billing as billing_router
 from apps.api.routers import events as events_router
@@ -101,8 +101,8 @@ def create_app(
         """Reports which credentials are missing, which auth mode is active, and which
         repository/storage backends are in use.
 
-        Returns credential *names* only, never values. `ready=false` means "a provider-backed
-        feature will 501", not "the process is down" — `/health` answers that.
+        Returns credential names only. A missing credential or billing schema makes
+        `ready` false. The database check inspects schema capabilities, not migration history.
 
         `repository` and `storage` are separate keys on purpose. The single `storage` key that
         used to live here reported `type(app.state.repository).__name__`, so a process running
@@ -112,15 +112,19 @@ def create_app(
         missing = app.state.settings.missing()
         mode = resolve_auth_mode(app.state.settings)
         storage: Storage = app.state.storage
+        live = app.state.settings.stripe_secret.startswith(("sk_live_", "rk_live_"))
+        billing_schema_ready = app.state.repository.billing_schema_ready(live=live)
         return {
-            "ready": not missing,
+            "ready": not missing and billing_schema_ready,
             "missing_credentials": missing,
             "auth_mode": mode.value,
             "unverified_identity": mode.value == "local_dev",
             "repository": type(app.state.repository).__name__,
             "storage": storage.describe(),
             "storage_configured": storage.configured,
-            "migrations_applied": False,
+            "migrations_applied": isinstance(app.state.repository, PostgresRepository)
+            and billing_schema_ready,
+            "billing_schema_ready": billing_schema_ready,
         }
 
     app.include_router(items_router.router)
