@@ -1,40 +1,12 @@
-/**
- * Pro paywall card (E6-T4), reused for the `upload_4th`, `on_model` and
- * `export_limit` triggers.
- *
- * Hard rules honoured here:
- * - The paywall states the plan AND the limit from the caller's own `quota` (the 402's
- *   `details` or `GET /v1/usage`), never a hardcoded "3 free items" or a Pro number. If the
- *   server did not send details, the copy names no number at all.
- * - In live mode there is no checkout yet: the Upgrade affordance is disabled and says so,
- *   and `DraftsProvider.upgradeToPro` refuses to grant Pro locally. Mock mode keeps the demo
- *   funnel.
- * - `paywall_variant` is SERVER-ASSIGNED and sticky in prod, served by
- *   `GET /v1/paywall/variant` (E8-T4). In live mode (`API_BASE` set) the variant is
- *   read from that route with the normal auth header, and `paywall_impression` carries
- *   the server's value. There is no server in mock mode, so we derive a *deterministic*
- *   variant from a hash of the subject and document that honestly — the mock hash is
- *   NOT the assignment the server makes.
- * - Emits `paywall_impression` exactly once on show, with the trigger + variant.
- *
- * What a failed live read does (and does not do)
- * ----------------------------------------------
- * The read is one attempt, fired when the card is shown. If it fails, the card still
- * renders — the paywall must never be blocked by analytics. What we do NOT do is invent a
- * variant for the event: `paywall_impression` is skipped for that show, because an impression
- * attributed to a variant the server did not assign corrupts the A/B comparison the event
- * exists for (ADR-005 §2). A missing impression undercounts honestly; a wrong one lies. The
- * value passed to `onUpgrade` falls back to the same deterministic hash used in mock mode,
- * and that is inert in live mode because Upgrade is disabled there and `subscription_started`
- * is written server-side from the Stripe webhook, never by this client.
- */
-
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 
 import { useAuth } from "../auth/AuthProvider";
 import { hashString } from "../lib/mockData";
-import { hasApi } from "../lib/env";
+import * as WebBrowser from "expo-web-browser";
+import { useDrafts } from "../offline/DraftsProvider";
+import { uuidv4 } from "../lib/uuid";
+import { config, hasApi } from "../lib/env";
 import { api } from "../lib/api";
 import { readPaywallVariant } from "../lib/exportFlow";
 import { PaywallTrigger, PaywallVariant, track } from "../lib/analytics";
@@ -53,16 +25,13 @@ export function PaywallCard(props: PaywallCardProps): JSX.Element {
   const { trigger, planOffered = "pro", quota = null, onUpgrade, onDismiss } = props;
   const auth = useAuth();
 
-  // Mock-mode variant: deterministic from the subject. Documented as mock-only; in live
-  // mode it is used only for the (inert) `onUpgrade` argument when the server read fails.
+  // Mock mode assigns its demo variant from the local subject.
   const mockVariant: PaywallVariant = useMemo<PaywallVariant>(() => {
     const variants: readonly PaywallVariant[] = ["a", "b", "c"];
     const v = variants[hashString(auth.subject) % variants.length];
     return v ?? "a";
   }, [auth.subject]);
 
-  // Live mode: the server's sticky variant, once it has been read.
-  const [serverVariant, setServerVariant] = useState<PaywallVariant | null>(null);
   const emittedRef = useRef(false);
 
   useEffect(() => {
@@ -85,8 +54,7 @@ export function PaywallCard(props: PaywallCardProps): JSX.Element {
     void (async () => {
       const read = await readPaywallVariant(api);
       // A failed or malformed read renders the card but emits no impression (header comment).
-      if (!read.ok) return;
-      if (active) setServerVariant(read.variant);
+      if (!active || !read.ok) return;
       if (!emittedRef.current) {
         emittedRef.current = true;
         track("paywall_impression", {
@@ -103,17 +71,58 @@ export function PaywallCard(props: PaywallCardProps): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // What Upgrade carries. Live mode uses the server value when known; until then (and on a
-  // failed read) the documented mock hash stands in. Inert in live mode: the client never
-  // writes `subscription_started` there.
-  const variant: PaywallVariant = serverVariant ?? mockVariant;
+  const { refreshUsage } = useDrafts();
+  const checkoutEnabled = Boolean(config.checkoutSuccessUrl && config.checkoutCancelUrl);
+  const copy = paywallCopy(trigger, quota, hasApi, checkoutEnabled);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const inFlight = useRef(false);
+  const attempt = useRef<{ subject: string; plan: string; key: string } | null>(null);
 
-  // The numbers come from the caller's own quota; with none, `paywallCopy` prints no digits.
-  const copy = paywallCopy(trigger, quota, hasApi);
+  async function upgrade() {
+    if (!hasApi) {
+      onUpgrade(mockVariant);
+      return;
+    }
+    if (inFlight.current || !checkoutEnabled) return;
+    inFlight.current = true;
+    setBusy(true);
+    setMessage("");
+    try {
+      const usage = await api.getUsage();
+      if (usage.plan !== "free") {
+        refreshUsage();
+        setMessage("You already have a paid subscription.");
+        return;
+      }
+      if (attempt.current?.subject !== auth.subject || attempt.current.plan !== planOffered) {
+        attempt.current = { subject: auth.subject, plan: planOffered, key: uuidv4() };
+      }
+      const session = await api.createCheckout({
+        plan: planOffered,
+        success_url: config.checkoutSuccessUrl,
+        cancel_url: config.checkoutCancelUrl,
+      }, attempt.current.key);
+      const url = new URL(session.checkout_url);
+      if (url.protocol !== "https:" || !url.hostname) throw new Error("Invalid checkout URL");
+      if (Platform.OS === "web") {
+        window.location.assign(session.checkout_url);
+      } else {
+        await WebBrowser.openBrowserAsync(session.checkout_url);
+        refreshUsage();
+        setMessage("Your plan updates after payment is confirmed.");
+      }
+    } catch {
+      setMessage("Checkout could not open. Please try again.");
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
 
   return (
     <View style={styles.card}>
-      <Text style={styles.kicker}>Snaplist Pro</Text>
+      <Text style={styles.kicker}>SnapList {planOffered === "pro" ? "Pro" : "Starter"}</Text>
       <Text style={styles.title}>{copy.title}</Text>
       <Text style={styles.body}>{copy.body}</Text>
       {copy.planLine ? <Text style={styles.plan}>{copy.planLine}</Text> : null}
@@ -123,14 +132,13 @@ export function PaywallCard(props: PaywallCardProps): JSX.Element {
           !copy.upgradeEnabled && styles.upgradeDisabled,
           pressed && copy.upgradeEnabled && styles.pressed,
         ]}
-        disabled={!copy.upgradeEnabled}
-        accessibilityState={{ disabled: !copy.upgradeEnabled }}
-        onPress={() => {
-          if (copy.upgradeEnabled) onUpgrade(variant);
-        }}
+        disabled={busy || !copy.upgradeEnabled}
+        accessibilityState={{ disabled: busy || !copy.upgradeEnabled }}
+        onPress={() => void upgrade()}
       >
-        <Text style={styles.upgradeText}>{copy.upgradeLabel}</Text>
+        <Text style={styles.upgradeText}>{busy ? "Opening checkout…" : hasApi && checkoutEnabled ? "Continue to checkout" : copy.upgradeLabel}</Text>
       </Pressable>
+      {message ? <Text accessibilityLiveRegion="polite" style={styles.body}>{message}</Text> : null}
       {onDismiss ? (
         <Pressable style={styles.dismiss} onPress={onDismiss}>
           <Text style={styles.dismissText}>Maybe later</Text>

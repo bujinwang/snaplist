@@ -1185,6 +1185,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "numpy" },
     { name = "onnxruntime" },
     { name = "pillow" },
@@ -1195,7 +1196,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1218,6 +1218,7 @@ sdxl = [
 requires-dist = [
     { name = "cryptography", specifier = ">=42,<51" },
     { name = "fastapi", specifier = ">=0.115,<0.116" },
+    { name = "httpx", specifier = ">=0.27,<0.28" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "onnxruntime", specifier = ">=1.20,<2" },
     { name = "pillow", specifier = ">=10.3,<12" },
@@ -1228,7 +1229,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.27,<0.28" },
     { name = "pytest", specifier = ">=8.2,<9" },
     { name = "ruff", specifier = ">=0.6,<0.7" },
 ]

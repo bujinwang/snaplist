@@ -754,8 +754,10 @@ exist.
 
 **E8-T1 acceptance**
 ```bash
-curl -s -X POST localhost:8000/v1/billing/checkout -H "authorization: Bearer $JWT" \
-  -d '{"plan":"starter","success_url":"...","cancel_url":"..."}' | jq .checkout_url
+curl -s -X POST localhost:8000/v1/checkout -H "authorization: Bearer $JWT" \
+  -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg ok "$STRIPE_CHECKOUT_SUCCESS_URL" --arg cancel "$STRIPE_CHECKOUT_CANCEL_URL" \
+    '{plan:"starter",success_url:$ok,cancel_url:$cancel}')" | jq .checkout_url
 ```
 DoD: test-mode only in dev; the price ids live in config, not in code; the response validates
 against `CheckoutResponse`; no card data ever reaches our API (Checkout hosts the form), so no

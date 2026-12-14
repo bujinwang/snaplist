@@ -42,6 +42,12 @@ function appConfig() {
       extra: {
         ...(base.extra || {}),
         ...resolveExtra(process.env, base.extra),
+        ...(process.env.STRIPE_CHECKOUT_SUCCESS_URL && process.env.STRIPE_CHECKOUT_CANCEL_URL
+          ? {
+              checkoutSuccessUrl: process.env.STRIPE_CHECKOUT_SUCCESS_URL.trim(),
+              checkoutCancelUrl: process.env.STRIPE_CHECKOUT_CANCEL_URL.trim(),
+            }
+          : {}),
       },
     },
   };

@@ -24,6 +24,8 @@ import React, {
   useState,
 } from "react";
 
+import { AppState } from "react-native";
+
 import {
   createDraftItem,
   makeMockAttributes,
@@ -65,7 +67,6 @@ import {
   withUploadSuccess,
 } from "../lib/liveFlow";
 import {
-  paywallUpgradeMode,
   quotaFromErrorDetails,
   quotaFromUsage,
   type QuotaInfo,
@@ -93,6 +94,7 @@ interface DraftsState {
    * server has not answered yet and the copy must stay neutral.
    */
   quota: QuotaInfo | null;
+  refreshUsage: () => void;
   /** When true, the NEXT attribute PATCH fails (rollback demo, E6-T3). */
   simulatePatchFailure: boolean;
   /**
@@ -723,12 +725,7 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
   );
 
   const upgradeToPro = useCallback((variant: "a" | "b" | "c"): void => {
-    const upgrade = paywallUpgradeMode(hasApi);
-    if (!upgrade.upgradeEnabled) {
-      // LIVE: there is no checkout and no server subscription yet. Granting Pro locally would
-      // hand out a plan the account does not have (and hide the next real 402). Do nothing.
-      return;
-    }
+    if (hasApi) return; // Only a server usage read can change the live plan.
     setIsPro(true);
     // `subscription_started` is written server-side from the Stripe webhook in live mode; the
     // client must not emit it. Mock mode still demonstrates the funnel event.
@@ -784,6 +781,16 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     [commit],
   );
 
+  const [usageRevision, setUsageRevision] = useState(0);
+  const refreshUsage = useCallback(() => setUsageRevision((v) => v + 1), []);
+  useEffect(() => {
+    if (!hasApi) return;
+    const listener = AppState.addEventListener("change", (state) => {
+      if (state === "active") refreshUsage();
+    });
+    return () => listener.remove();
+  }, [refreshUsage]);
+
   // ---- usage bootstrap (live mode only) ------------------------------------
   // `GET /v1/usage` is the only source for the plan; the server, not a constant, decides
   // whether the caller is Pro. Advisory: a failure must not stop the draft queue loading.
@@ -806,7 +813,7 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     return () => {
       active = false;
     };
-  }, [auth.ready]);
+  }, [auth.ready, auth.subject, usageRevision]);
 
   // ---- load + resume on mount ----------------------------------------------
   // `auth.ready` flips after the first paint. The ref keeps that transition from loading and
@@ -847,6 +854,7 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     isPro,
     online,
     quota,
+    refreshUsage,
     simulatePatchFailure,
     capture,
     retry,

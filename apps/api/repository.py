@@ -398,6 +398,8 @@ class Repository(Protocol):
 
     def set_plan(self, user_id: UUID, plan: PlanTier) -> None: ...
 
+    def claim_stripe_event(self, event_id: str) -> bool: ...
+
     def get_paywall_variant(self, user_id: UUID) -> str: ...
 
     def assign_paywall_variant(self, user_id: UUID) -> str: ...
@@ -446,6 +448,9 @@ class Repository(Protocol):
 
 
 _SCHEMA = """
+create table if not exists stripe_webhook_receipts (
+    event_id text primary key not null
+);
 create table if not exists profiles (
     user_id      text primary key,
     plan         text not null default 'free',
@@ -1472,6 +1477,13 @@ class SqliteRepository:
         except ValueError:
             return PlanTier.FREE
 
+    def claim_stripe_event(self, event_id: str) -> bool:
+        return self._execute(
+            "insert into stripe_webhook_receipts (event_id) values (?) "
+            "on conflict (event_id) do nothing",
+            (event_id,),
+        ) == 1
+
     def set_plan(self, user_id: UUID, plan: PlanTier) -> None:
         self._execute(
             "insert into profiles (user_id, plan, created_at) values (?, ?, ?) "
@@ -1731,7 +1743,7 @@ class PostgresRepository:
             with self._conn.transaction():
                 self._conn.execute(
                     "truncate table items, assets, jobs, usage_events, events, profiles, "
-                    "idempotency_keys restart identity cascade"
+                    "idempotency_keys, stripe_webhook_receipts restart identity cascade"
                 )
                 for plan, value in (
                     ("free", seed.free),
@@ -2256,6 +2268,13 @@ class PostgresRepository:
             return PlanTier(rows[0]["plan"])
         except ValueError:
             return PlanTier.FREE
+
+    def claim_stripe_event(self, event_id: str) -> bool:
+        return self._execute(
+            "insert into stripe_webhook_receipts (event_id) values (%s) "
+            "on conflict (event_id) do nothing",
+            (event_id,),
+        ) == 1
 
     def set_plan(self, user_id: UUID, plan: PlanTier) -> None:
         self._execute(

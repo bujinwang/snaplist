@@ -1,15 +1,4 @@
-"""The other half of the Stripe refusal: what happens when the credentials *are* configured.
-
-`test_scaffold.py` proves the missing-credential branch — 501 naming `stripe_secret`. But the
-branch that runs when `STRIPE_SECRET` and `STRIPE_WEBHOOK_SECRET` are both set is the one that
-would ship a free-subscription bug, and it had no test at all:
-
-    if both secrets are present and the code returns a fake checkout_url, or accepts an
-    unsigned webhook as verified, every test written so far stays green.
-
-So these tests configure a fictional key pair and assert the endpoint still refuses, with no
-success-shaped payload anywhere. A 2xx here would be a bug, not a feature.
-"""
+"""Checkout configuration failures and signed webhook requirements."""
 
 from __future__ import annotations
 
@@ -50,13 +39,11 @@ def configured_client() -> TestClient:
         repository.close()
 
 
-def test_checkout_still_refuses_when_credentials_exist(configured_client: TestClient) -> None:
+def test_checkout_requires_a_price_for_the_requested_plan(configured_client: TestClient) -> None:
     response = configured_client.post("/v1/checkout", headers=HEADERS, json=CHECKOUT_BODY)
-    assert response.status_code == 501, (
-        f"checkout must not pretend with a real secret configured: {response.text}"
-    )
+    assert response.status_code == 501, response.text
     body = response.json()
-    assert body["error"]["code"] == "not_implemented"
+    assert body["error"]["details"]["missing_credential"] == "stripe_price_pro"
     # No success-shaped payload may leak out of a refusal.
     assert "checkout_url" not in body
     assert "session_id" not in body

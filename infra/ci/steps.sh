@@ -101,7 +101,7 @@ step_test_js() {
 }
 
 step_setup_pg() {
-  _emit setup_pg 'infra/ci/pg_setup.sh (drop+create, shim, 4 migrations, ON_ERROR_STOP=1)'
+  _emit setup_pg 'infra/ci/pg_setup.sh (drop+create, shim, 5 migrations, ON_ERROR_STOP=1)'
   bash infra/ci/pg_setup.sh
 }
 

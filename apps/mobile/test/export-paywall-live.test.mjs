@@ -569,3 +569,16 @@ test("hasApi is the mock-vs-live switch and follows API_BASE", () => {
     rmSync(mock.dir, { recursive: true, force: true });
   }
 });
+
+test("checkout sends the selected plan and return URLs with auth and an attempt key", async () => {
+  const session = { session_id: "cs_test_123", checkout_url: "https://checkout.stripe.com/c/test" };
+  const transport = recordingFetch(() => responseOf({ body: session }));
+  const body = { plan: "pro", success_url: "https://example.test/ok", cancel_url: "https://example.test/cancel" };
+  assert.deepEqual(await clientWith(transport).createCheckout(body, "attempt-1"), session);
+  const [{ url, init }] = transport.calls;
+  assert.equal(url, "https://api.example.com/v1/checkout");
+  assert.equal(init.method, "POST");
+  assert.deepEqual(JSON.parse(init.body), body);
+  assert.equal(headerValue(init.headers, "authorization"), "Bearer access-token");
+  assert.equal(headerValue(init.headers, "idempotency-key"), "attempt-1");
+});

@@ -172,3 +172,10 @@ test("the plan name is the account's own, never a boolean", () => {
   assert.equal(planName("pro"), "Pro");
   assert.equal(planName(null), null);
 });
+
+test("a configured live paywall enables checkout and shows the server quota", () => {
+  const copy = paywallCopy("upload_4th", { plan: "free", used: 3, limit: 3, remaining: 0 }, true, true);
+  assert.equal(copy.upgradeEnabled, true);
+  assert.match(copy.planLine, /3 of 3/);
+  assert.doesNotMatch(copy.body, /aren't live/);
+});

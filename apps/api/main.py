@@ -11,8 +11,8 @@ Scope of this build (see docs/HANDOFF-engineer.md for the honest list):
 * `POST /v1/account/merge` — real: an anonymous caller (ADR-003) with a verified
   `merge-into` token re-points its rows into that account and records the merge. There is no
   silent path: the target identity must be proven by a token, not declared in a body.
-* `/v1/checkout`, `/v1/webhooks/stripe`, `/v1/items/{id}/rerender`, `/v1/items/{id}/on-model`
-  — **501**, because they need Stripe / a worker / FASHN. No fake success anywhere.
+* `POST /v1/checkout` creates a hosted Stripe subscription session when billing is configured.
+  `POST /v1/webhooks/stripe` verifies signed Stripe events and applies plan changes.
 
     make dev            # .venv/bin/python -m uvicorn apps.api.main:app --reload --port 8000
 
