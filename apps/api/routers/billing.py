@@ -10,8 +10,9 @@ from pydantic import HttpUrl, ValidationError
 
 from apps.api import errors, web
 from apps.api.auth import Caller, current_caller
-from apps.api.schemas import CheckoutRequest, CheckoutResponse, ErrorResponse
+from apps.api.schemas import CheckoutRequest, CheckoutResponse, ErrorResponse, PlanTier
 from apps.api.settings import Settings
+from apps.api.stripe_prices import live_mode, verify_price
 
 router = APIRouter(prefix="/v1", tags=["billing"])
 STRIPE_SESSIONS_URL = "https://api.stripe.com/v1/checkout/sessions"
@@ -33,10 +34,6 @@ def _checkout_price(settings: Settings, body: CheckoutRequest) -> str:
                 "Checkout is not configured on this deployment.",
                 details={errors.DETAIL_MISSING_CREDENTIAL: name, "ticket": "E8-T1"},
             )
-    if settings.env.strip().lower() not in {"prod", "production"} and not (
-        settings.stripe_secret.startswith(("sk_test_", "rk_test_"))
-    ):
-        raise errors.unavailable("Checkout requires a Stripe test key outside production.")
     if (
         body.success_url != settings.stripe_checkout_success_url
         or body.cancel_url != settings.stripe_checkout_cancel_url
@@ -48,7 +45,7 @@ def _checkout_price(settings: Settings, body: CheckoutRequest) -> str:
 @router.post(
     "/checkout",
     response_model=CheckoutResponse,
-    responses={501: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    responses={code: {"model": ErrorResponse} for code in (409, 501, 503)},
     summary="Create a hosted Stripe subscription checkout session",
 )
 def create_checkout(
@@ -58,6 +55,20 @@ def create_checkout(
 ) -> CheckoutResponse:
     settings = web.settings_of(request)
     price_id = _checkout_price(settings, body)
+    live = live_mode(settings)
+    if live:
+        for target in (body.success_url, body.cancel_url):
+            try:
+                url = HttpUrl(target)
+            except ValidationError as exc:
+                raise errors.unavailable("Invalid checkout return URL.") from exc
+            if url.scheme != "https" or url.username or url.password:
+                raise errors.unavailable("Live checkout requires HTTPS return URLs.")
+    repository = web.repository_of(request)
+    if not repository.billing_schema_ready(live=live):
+        raise errors.unavailable("The billing database is not ready for checkout.")
+    if repository.get_plan(caller.user_id) != PlanTier.FREE:
+        raise errors.conflict("This seller already has a paid subscription.")
     user_id = str(caller.user_id)
     form = {
         "mode": "subscription",
@@ -77,15 +88,11 @@ def create_checkout(
         # Stripe scopes keys to the merchant. Two sellers can supply the same attempt id.
         headers["Idempotency-Key"] = sha256(f"checkout:{user_id}:{attempt}".encode()).hexdigest()
     try:
-        response = httpx.post(
-            STRIPE_SESSIONS_URL,
-            auth=(settings.stripe_secret, ""),
-            data=form,
-            headers=headers,
-            timeout=10.0,
-        )
-        response.raise_for_status()
-        session = response.json()
+        with httpx.Client(auth=(settings.stripe_secret, ""), timeout=10.0) as client:
+            verify_price(client, body.plan, price_id, live=live)
+            response = client.post(STRIPE_SESSIONS_URL, data=form, headers=headers)
+            response.raise_for_status()
+            session = response.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise errors.unavailable("Stripe could not create the checkout session.") from exc
     if not isinstance(session, dict):

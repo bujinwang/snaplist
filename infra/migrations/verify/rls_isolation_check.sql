@@ -20,7 +20,7 @@ on conflict (id) do nothing;
 
 -- Run as the seller-facing role, exactly like PostgREST does.
 grant usage on schema public to authenticated;
-grant select, insert, update, delete on all tables in schema public to authenticated;
+grant select, insert, update, delete on public.items, public.usage_events to authenticated;
 grant usage, select on all sequences in schema public to authenticated;
 
 set role authenticated;

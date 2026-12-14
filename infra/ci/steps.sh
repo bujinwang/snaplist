@@ -101,7 +101,7 @@ step_test_js() {
 }
 
 step_setup_pg() {
-  _emit setup_pg 'infra/ci/pg_setup.sh (drop+create, shim, 5 migrations, ON_ERROR_STOP=1)'
+  _emit setup_pg 'infra/ci/pg_setup.sh (drop+create, shim, numbered migrations, ON_ERROR_STOP=1)'
   bash infra/ci/pg_setup.sh
 }
 
@@ -113,7 +113,7 @@ step_test_py() {
   # the postgres half is missing, so "the service was down" cannot masquerade as coverage.
   export SNAPLIST_TEST_PG="${SNAPLIST_TEST_PG:-postgresql://postgres:snaplist@127.0.0.1:5432/snaplist_pgtest}"
   junit="$(mktemp "${TMPDIR:-/tmp}/snaplist-junit.XXXXXX")" || return 1
-  _emit test_py ".venv/bin/python -m pytest --junitxml=<tmp> (SNAPLIST_TEST_PG=${SNAPLIST_TEST_PG})"
+  _emit test_py '.venv/bin/python -m pytest --junitxml=<tmp> (SNAPLIST_TEST_PG configured)'
   .venv/bin/python -m pytest --junitxml="$junit" || rc=$?
   # The parametrization check runs even when pytest failed: "the PG half never ran" is a different
   # failure from "a test failed", and the log should say which one happened.

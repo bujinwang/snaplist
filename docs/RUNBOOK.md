@@ -98,7 +98,7 @@ curl -s localhost:8000/readyz | jq
 ```bash
 brew install supabase/tap/supabase
 supabase start                 # prints the local URL + keys; put them in .env
-supabase db reset              # applies infra/migrations/*.sql
+# Apply the numbered SQL files in infra/migrations in order to the local database.
 ```
 
 **Unblocks:** E5-T1 … E5-T5 (schema, endpoints, storage, auth), E6-T1 (mobile sign-in),
@@ -107,25 +107,73 @@ without it; nothing that touches data does.
 
 ## 3. Stripe Checkout and subscription webhooks
 
-For PostgreSQL deployments, apply `infra/migrations/0005_stripe_webhook_receipts.sql`
-before deploying this version of the billing service. SQLite creates the receipt table on startup.
+### Prepare PostgreSQL
+
+Use a staging database first. For a new Supabase project, run the numbered SQL files
+in `infra/migrations/` through `0004` in order. Confirm the target and a recoverable
+backup before upgrading an existing project. Inject its TLS PostgreSQL URL as
+`SNAPLIST_DB` in the process environment from the deployment secret store.
+Both the API and migration command read this variable directly from the environment.
+Keep it out of command arguments, client builds, logs and Git.
+
+From the repository root, run the read-only check with PostgreSQL support installed.
+
+```bash
+uv sync --frozen --group pg
+.venv/bin/python -m apps.api.billing_db
+```
+
+The check exits 1 for an incomplete schema or database error and 2 for missing local
+configuration. On a confirmed SnapList database through `0004`, use the migration
+role for the first command below, then verify with the API database role.
+
+```bash
+.venv/bin/python -m apps.api.billing_db --apply
+.venv/bin/python -m apps.api.billing_db
+```
+
+The command applies only `0005` (Stripe receipts) and `0006` (seller profile permissions)
+in one transaction. It rolls back if verification fails. The API needs a privileged
+server connection capable of reading and updating profiles and claiming receipts.
+`GET /readyz` reports the PostgreSQL schema checks in `migrations_applied` and
+the current mode's database capability in `billing_schema_ready`. Neither proves
+Stripe connectivity. SQLite supports local test checkout only.
+
+**Keep hosted databases away from the test suite.** `infra/ci/pg_setup.sh` and
+`make test-pg` rebuild a disposable database. The tests truncate data in
+`SNAPLIST_TEST_PG`. The files under `infra/migrations/verify/` are local fixtures.
+
+### Verify Checkout in the Stripe sandbox
 
 1. Set `STRIPE_SECRET` to the Stripe sandbox secret key for development. Configure
-   monthly recurring prices for Starter ($19) and Pro ($49) in the same Stripe account and
-   mode. Put their IDs in `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO`.
+   active, licensed monthly USD prices for Starter ($19) and Pro ($49) in the same
+   Stripe account and mode. Put their IDs in `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO`.
+   Run `.venv/bin/python -m apps.api.stripe_prices` for a read-only check of both
+   [Stripe prices](https://docs.stripe.com/api/prices/retrieve). Checkout verifies
+   the selected price again before creating a session. A restricted key needs
+   permission to read prices and create Checkout sessions.
 2. Set `STRIPE_CHECKOUT_SUCCESS_URL` and `STRIPE_CHECKOUT_CANCEL_URL` to the exact
    merchant-owned return URLs the client will send. The success URL can include Stripe's
    literal `{CHECKOUT_SESSION_ID}` placeholder.
 3. Run `stripe listen --forward-to localhost:8000/v1/webhooks/stripe` and configure
    `STRIPE_WEBHOOK_SECRET` with its signing secret. For a deployed endpoint, use the signing
-   secret for that endpoint. Restart the API after changing configuration.
+   secret for that endpoint. Subscribe to `checkout.session.completed`,
+   `checkout.session.async_payment_succeeded`, `invoice.paid`,
+   `customer.subscription.updated` and `customer.subscription.deleted`.
+   Restart the API after changing configuration.
 4. Send an authenticated `POST /v1/checkout` with `plan` set to `starter` or `pro`,
    plus the two return URLs. Clients can send an `Idempotency-Key` per purchase attempt
    and reuse it when retrying the same request. Open the returned `checkout_url` and complete
    a test payment. Verify the seller's plan with `GET /v1/usage` after webhook delivery.
+   Resend the event and verify `replayed: true`. A subsequent checkout for a paid
+   seller must return 409.
 5. Exercise cancellation in Stripe's sandbox and verify the seller's plan returns to Free
    after `customer.subscription.deleted`. Closing or abandoning the checkout page leaves
    the seller's existing plan in place.
+
+For production use `ENV=production`, verified Supabase auth and PostgreSQL. Configure
+the live key, live prices, merchant HTTPS return URLs and the live endpoint's signing
+secret separately. Repeat both read-only checks before enabling the client.
 
 ## 4. FASHN — `FASHN_API_KEY`
 

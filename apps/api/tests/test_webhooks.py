@@ -18,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.main import create_app
-from apps.api.repository import SqliteRepository
+from apps.api.repository import PostgresRepository, SqliteRepository
 from apps.api.settings import Settings
 
 TEST_SECRET = "whsec_test_known_secret"
@@ -90,6 +90,30 @@ def test_missing_secret_returns_503_and_names_credential(no_secret_client: TestC
     response = no_secret_client.post("/v1/webhooks/stripe", content=b"{}")
     assert response.status_code == 503, response.text
     assert response.json()["error"]["details"]["missing_credential"] == "stripe_webhook_secret"
+
+
+def test_signed_sandbox_event_cannot_change_live_plan_or_consume_receipt(
+    client, settings, repository
+):
+    settings.env = "production"
+    settings.stripe_webhook_secret = TEST_SECRET
+    event = json.loads(_checkout_completed(user_id=USER, plan="pro"))
+    live_status = 200 if isinstance(repository, PostgresRepository) else 503
+    for key, mode, status in [
+        ("", False, 503),
+        ("sk_live_example", False, 400),
+        ("sk_live_example", True, live_status),
+    ]:
+        settings.stripe_secret = key
+        payload = json.dumps({**event, "livemode": mode}).encode()
+        response = client.post(
+            "/v1/webhooks/stripe", content=payload, headers={"Stripe-Signature": _sign(payload)}
+        )
+        assert response.status_code == status
+    if live_status == 200:
+        assert response.json() == {"received": True, "plan": "pro"}
+    else:
+        assert repository.get_plan(USER).value == "free"
 
 
 def test_signed_checkout_grants_plan_and_updates_quota(webhook_client: TestClient) -> None:
