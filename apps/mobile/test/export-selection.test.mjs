@@ -103,6 +103,9 @@ test("screen wiring carries local reviewed ID and fences the result on the selec
   assert.match(exportSource, /coordinator\.busy\(\)/);
   assert.match(exportSource, /subscribeItemChanges\(/);
   assert.match(exportSource, /isCurrent: \(\) => isLeaseCurrent\(lease\)/);
+  assert.match(exportSource, /expectedUserId: requestUserRef\.current/);
+  const apiSource = readFileSync(join(mobileRoot, "src", "lib", "api.ts"), "utf8");
+  assert.match(apiSource, /getExportAuth: \(\) => captureExportAuth/);
   const navSource = readFileSync(join(mobileRoot, "src", "navigation", "NavContext.tsx"), "utf8");
   assert.match(navSource, /useState\(createExportRequestCoordinator\)/);
   assert.match(navSource, /exportRequests\.invalidate\(\)/);
@@ -208,4 +211,45 @@ test("abandoned export retains lock across re-entry and never delivers old respo
   assert.ok(next);
   assert.equal(coordinator.isCurrent(next,current),true);
   coordinator.finish(next);
+});
+
+test("navigation invalidation during deferred credential lookup blocks the actual export fetch", async () => {
+  const { createApiClient } = nodeRequire(join(scratch, "lib", "apiCore.js"));
+  const coordinator = createExportRequestCoordinator();
+  let target = navigateTo(review, "export", first.item_id);
+  let selected = exportSelectionFor(selectExportDraft([first, second], target.exportItemId), "ebay");
+  const lease = coordinator.begin(selected);
+  let resolveAuth;
+  let authStarted;
+  const enteredAuth = new Promise(resolve => { authStarted = resolve; });
+  const credentials = new Promise(resolve => { resolveAuth = resolve; });
+  let fetchCalls = 0;
+  const client = createApiClient({
+    baseUrl: "https://example.invalid/",
+    getAuth: () => { authStarted(); return credentials; },
+    fetchImpl: async () => { fetchCalls++; throw new Error("No request should dispatch"); },
+  });
+  const events = [];
+  const deliveries = [];
+  const running = runLiveExport({
+    client, itemId: first.server_item_id, marketplace: "ebay", expectedUserId: "synthetic-user",
+    sink: { clicked: () => events.push("clicked"), delivered: () => events.push("delivered") },
+    delivery: { deliver: async input => { deliveries.push(input); return { status: "delivered" }; } },
+    isCurrent: () => coordinator.isCurrent(lease, selected),
+  }).finally(() => coordinator.finish(lease));
+  await enteredAuth;
+  target = navigateTo(target, "review");
+  coordinator.invalidate(); // mirrors synchronous NavProvider departure
+  target = navigateTo(target, "export", second.item_id);
+  selected = exportSelectionFor(selectExportDraft([first, second], target.exportItemId), "ebay");
+  assert.equal(coordinator.begin(selected), null);
+  resolveAuth({ accessToken: "synthetic-token", userId: "synthetic-user" });
+  const result = await running;
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(result.fileProduced, undefined);
+  assert.equal(fetchCalls, 0);
+  assert.deepEqual(deliveries, []);
+  assert.deepEqual(events, ["clicked"]);
+  assert.equal(coordinator.busy(), false);
 });

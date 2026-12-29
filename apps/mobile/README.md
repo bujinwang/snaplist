@@ -44,12 +44,21 @@ any share or clipboard already initiated. This is conservative client-side
 presentation/request safety, not server cancellation, backend idempotency,
 account isolation, delivery auditing or actual marketplace-file validation.
 
-The account fence observes only AuthProvider's local current user ID, not a
-Supabase session-change subscription or monotonic identity epoch. The API may
-still be awaiting asynchronous auth resolution when a local lease is invalidated;
-this UI does not cancel dispatch or prevent a request from being sent with changed
-auth after that wait. Server-side authentication, ownership, request idempotency
-and account isolation need separate integration checks.
+The guarded export waits for asynchronous credentials and checks the same
+local selection, AuthProvider-observed user ID and captured auth source again
+synchronously just
+before invoking fetch. A changed/missing source, source reconfiguration
+(including restoration), or known local user-ID mismatch fails closed: no
+new POST, share/copy, server preview or delivered event (an attempted tap still
+records the click). The source is paired with
+the resolved credentials only for this guarded path; ordinary endpoints and
+wire payloads are unchanged. A request already handed to fetch or native
+delivery cannot be recalled; after dispatch, the existing local intent fence
+still governs response delivery. This is not an actual Supabase session-event
+subscription, a monotonic user-identity epoch, or verification that a token
+belongs to an observed identity; provider-side and unobserved identity
+changes still require separate integration testing. Server-side authentication,
+ownership, request idempotency and account isolation remain release gates.
 
 The live **single-item** response is checked at runtime before any new native
 share/clipboard action, delivered event or server CSV preview. The exact
@@ -78,7 +87,10 @@ marketplace file; mock mode simulates only and writes/publishes nothing.
 Verification: pinned Node 22.23.4/pnpm 12.16.1 locked offline install; full
 mobile tests and TypeScript check. Deferred client/delivery test doubles
 exercise navigation/re-entry, duplicate press, changed and restored garment,
-stale success/error and actual prior delivery completion. Structural response
+stale success/error and actual prior delivery completion. Deferred credential
+fixtures verify local route invalidation, known user mismatch, source replacement/
+restoration and stale source before dispatch using the actual API client with a
+recording fetch double (no real network). Structural response
 fixtures and the real shared CSV writer (compiled locally) check metadata and
 logical-row guards without a live export. Pure tests plus
 screen-wiring checks do not exercise React Native on a device or real OS
