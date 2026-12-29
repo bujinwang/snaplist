@@ -9,7 +9,7 @@ Wires the implemented stages into the product's core asset pack and writes three
     prettified.png   rectified flat-lay on the neutral backdrop (segment -> matte -> rectify
                      -> prettify(--prettify, default CLASSICAL))
     attributes.json  the E3 VLM extractor's validated ItemAttributes, or an explicit
-                     `UNMEASURED` marker naming the missing config when no VLM is set
+                     `UNMEASURED` marker when no VLM is set or the test fixture is selected
 
 The CLI calls `get_extractor()` with NO argument on purpose: E3-T1 requires the provider be
 chosen by configuration (`SNAPLIST_ATTRS_PROVIDER`), not by a code change here or in apps/api.
@@ -128,6 +128,54 @@ def _fmt_seconds(meta_stage: str, backend: object, seconds: float | None) -> str
     return f"  {meta_stage:<17} backend={backend} seconds={shown}"
 
 
+def _attribute_document(photo: bytes) -> dict:
+    """Collect developer CLI attributes without promoting test fixtures into measurements."""
+    try:
+        extractor = get_extractor()
+        attrs = extractor.extract(photo)
+        if extractor.name == "stub" or attrs.model_version.startswith("stub:"):
+            # A fixture is not a VLM prediction, even though it passes the schema.
+            # Preserve provenance, but never expose placeholder attributes in a measured record.
+            return {
+                "status": "UNMEASURED",
+                "stage": "attrs (E3)",
+                "provider": extractor.name,
+                "model_version": attrs.model_version,
+                "reason": "The selected extractor returned a test fixture, not a real prediction.",
+            }
+        attributes_doc: dict = {
+            "status": "measured",
+            "provider": extractor.name,
+            "attributes": json.loads(attrs.model_dump_json()),
+        }
+        meta = getattr(extractor, "last_meta", None)
+        if meta is not None:
+            attributes_doc["round_trip_seconds"] = meta.seconds
+            attributes_doc["cost_usd"] = meta.cost_usd  # None == UNMEASURED, not 0.0
+            # Real token counts make BRIEF.md's <= $0.03/item ceiling observable. They were
+            # summed across the repair retry in the adapter; surface them for the cost report.
+            attributes_doc["prompt_tokens"] = meta.notes.get("prompt_tokens")
+            attributes_doc["completion_tokens"] = meta.notes.get("completion_tokens")
+    except AttributesUnavailable as exc:
+        attributes_doc = {
+            "status": "UNMEASURED",
+            "stage": "attrs (E3)",
+            "reason": str(exc),
+            "note": "No attributes are guessed when the configured VLM is unavailable; "
+            "accuracy is UNMEASURED.",
+        }
+    except AttributeExtractionFailed as exc:
+        attributes_doc = {
+            "status": "failed",
+            "stage": "attrs (E3)",
+            "reason_code": exc.reason_code,
+            "attempts": exc.attempts,
+            "detail": str(exc),
+        }
+
+    return attributes_doc
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     src = Path(args.src)
@@ -189,47 +237,16 @@ def main(argv: list[str] | None = None) -> int:
     # prettified = rectified flat-lay through the selected prettify mode
     (dst / "prettified.png").write_bytes(pt.prettified_png)
 
-    # attributes: config-driven extractor. No VLM configured => explicit UNMEASURED marker,
-    # never a fabricated record and never a silent stub.
-    try:
-        extractor = get_extractor()
-        attrs = extractor.extract(photo)
-        attributes_doc: dict = {
-            "status": "measured",
-            "provider": extractor.name,
-            "attributes": json.loads(attrs.model_dump_json()),
-        }
-        meta = getattr(extractor, "last_meta", None)
-        if meta is not None:
-            attributes_doc["round_trip_seconds"] = meta.seconds
-            attributes_doc["cost_usd"] = meta.cost_usd  # None == UNMEASURED, not 0.0
-            # Real token counts make BRIEF.md's <= $0.03/item ceiling observable. They were
-            # summed across the repair retry in the adapter; surface them for the cost report.
-            attributes_doc["prompt_tokens"] = meta.notes.get("prompt_tokens")
-            attributes_doc["completion_tokens"] = meta.notes.get("completion_tokens")
-    except AttributesUnavailable as exc:
-        attributes_doc = {
-            "status": "UNMEASURED",
-            "stage": "attrs (E3)",
-            "reason": str(exc),
-            "note": "docs/RUNBOOK.md §6: the VLM provider decision is Bert's and is still "
-            "open. No attributes are guessed; accuracy is UNMEASURED.",
-        }
-    except AttributeExtractionFailed as exc:
-        attributes_doc = {
-            "status": "failed",
-            "stage": "attrs (E3)",
-            "reason_code": exc.reason_code,
-            "attempts": exc.attempts,
-            "detail": str(exc),
-        }
+    # Attributes are independent of the image stages. A missing provider or an
+    # explicitly selected fixture is reported honestly as UNMEASURED.
+    attributes_doc = _attribute_document(photo)
 
     (dst / "attributes.json").write_text(json.dumps(attributes_doc, indent=2))
 
     cov = _coverage(seg.mask_png)
     generative = pt.meta.notes.get("generative") or {}
     print(
-        f"OK  backend={seg.meta.backend} device={seg.meta.device} "
+        f"OK (image stages)  backend={seg.meta.backend} device={seg.meta.device} "
         f"category={args.category} mask_coverage={cov} "
         f"prettify={pt.meta.notes.get('mode')} total={elapsed:.2f}s\n"
         + "\n".join(
