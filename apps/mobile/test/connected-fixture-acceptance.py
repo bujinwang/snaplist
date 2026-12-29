@@ -11,15 +11,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
-from dataclasses import replace
-from datetime import UTC, datetime
 from functools import partial
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -126,16 +126,25 @@ def backend(args):
         or (Path.cwd() / ".env").exists()
     ):
         raise SystemExit("Backend mode requires a disposable orchestrated fixture environment.")
+
     # The orchestration process supplies only a minimal environment and an
     # empty scratch cwd; never import the API in the user's normal environment.
-    from fastapi.testclient import TestClient
+    # Refuse all outbound Python socket connections (TestClient is in process).
+    def deny_network(event, _arguments):
+        if event in {"socket.connect", "socket.getaddrinfo", "socket.gethostbyname"}:
+            raise RuntimeError("Fixture backend outbound sockets are forbidden")
 
+    sys.addaudithook(deny_network)
+    from fastapi.testclient import TestClient
+    from PIL import Image, ImageDraw
+
+    from apps.api.jobs import pipeline
     from apps.api.main import create_app
     from apps.api.repository import SqliteRepository
-    from apps.api.schemas import JobState
+    from apps.api.schemas import ItemAttributes, JobState
     from apps.api.settings import Settings
     from apps.api.storage import LocalStorage
-    from apps.api.tests.test_pipeline_e2e import FakeExtractor
+    from apps.api.tests.test_pipeline_e2e import FakeExtractor, full_frame_segment, worker_for
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(FixtureFiles, directory=str(args.dist)))
     origin = f"http://127.0.0.1:{server.server_port}"
@@ -143,61 +152,134 @@ def backend(args):
     storage = LocalStorage(
         args.fixture_file.parent / "objects",
         secret=b"disposable-fictional-local-signing-key",
-        max_upload_bytes=MAX_BODY,
+        max_upload_bytes=10_000_000,  # Worker-generated PNG may exceed bridge request cap.
     )
     settings = Settings(env="local", supabase_jwt_secret="", storage_backend="local")
     assert not settings.supabase_url and not settings.stripe_secret
     assert not settings.fashn_api_key and not settings.modal_token_id
 
+    intake = []
+
     def prepared(client, owner, label, color, condition):
+        # A schematic generated tee, not a photograph or model benchmark.
+        image = Image.new("RGB", (256, 320), "white")
+        draw = ImageDraw.Draw(image)
+        draw.polygon(
+            [
+                (44, 70),
+                (94, 40),
+                (162, 40),
+                (212, 70),
+                (236, 134),
+                (189, 150),
+                (180, 279),
+                (76, 279),
+                (67, 150),
+                (20, 134),
+            ],
+            fill=color,
+        )
+        draw.rectangle((83, 90, 173, 118), fill="white")
+        draw.text((87, 97), label, fill="black")
+        jpeg = io.BytesIO()
+        image.save(jpeg, format="JPEG", quality=90)
+        generated = jpeg.getvalue()
+        digest = hashlib.sha256(generated).hexdigest()
+
         headers = {"x-snaplist-user-id": str(owner)}
         created = client.post(
-            "/v1/items", headers=headers, json={"filename": "synthetic-unused.png"}
+            "/v1/items", headers=headers, json={"filename": "generated-fixture.jpg"}
         )
         assert created.status_code == 202, created.text
         ids = created.json()
         item_id, job_id = UUID(ids["item_id"]), UUID(ids["job_id"])
-        fake = FakeExtractor()
-        # The existing fake extractor ignores image content. These bytes
-        # are not a photograph and no worker/model/pipeline is invoked.
-        attributes = fake.extract(b"synthetic metadata only").model_dump(mode="json")
-        attributes.update(
+        job_path = f"/v1/jobs/{job_id}"
+        queued = client.get(job_path, headers=headers)
+        assert queued.status_code == 200 and queued.json()["state"] == "queued"
+        assert queued.json()["item_id"] == str(item_id)
+        assert repository.get_item(item_id, user_id=owner).path_for("source") is None
+
+        class FixtureExtractor(FakeExtractor):
+            def extract(self, photo):
+                assert photo == generated
+                attrs = super().extract(photo).model_dump(mode="json")
+                attrs.update(
+                    {
+                        "subcategory": "fictional tee",
+                        "colors": [color],
+                        "brand": label,
+                        "size_label": "M",
+                        "condition": condition,
+                        "confidence": {},
+                        "needs_review": [],
+                    }
+                )
+                return ItemAttributes.model_validate(attrs)
+
+        fake = FixtureExtractor()
+        # The worker cannot claim the job until actual upload records a source.
+        original_segment = pipeline.segment
+        pipeline.segment = lambda photo, *_a, **_kw: full_frame_segment(photo)
+        try:
+            worker = worker_for(repository, storage, extractor=fake)
+            assert worker.run_pending() == 0 and fake.calls == 0
+            signed = urlsplit(ids["upload_url"])
+            upload_path = signed.path + "?" + signed.query
+            uploaded = client.put(
+                upload_path, content=generated, headers={"content-type": "image/jpeg"}
+            )
+            assert uploaded.status_code == 201, uploaded.text
+            source = repository.get_item(item_id, user_id=owner)
+            assert source is not None and source.path_for("source")
+            assert storage.read(source.path_for("source")) == generated
+            assert client.get(job_path, headers=headers).json()["state"] == "queued"
+            assert worker.run_pending() == 1, client.get(job_path, headers=headers).text
+        finally:
+            pipeline.segment = original_segment
+
+        done = client.get(job_path, headers=headers)
+        assert done.status_code == 200 and done.json()["state"] == "done", done.text
+        assert done.json()["item_id"] == str(item_id)
+        assert fake.calls == 1, (done.text, fake.calls)
+        job = repository.get_job(job_id, user_id=owner)
+        assert job is not None and job.state is JobState.DONE
+        assert job.provider and "fake-vlm" in job.provider
+        assert job.cost_micros is None
+        pack = client.get(f"/v1/items/{item_id}", headers=headers)
+        assert pack.status_code == 200
+        attributes = pack.json()["attributes"]
+        assert attributes["brand"] == label and attributes["model_version"] == "fake-vlm-1"
+        assert attributes["confidence"] == {}
+        item = repository.get_item(item_id, user_id=owner)
+        assert item is not None
+        assets = {asset.kind: asset for asset in item.assets}
+        assert set(assets) == {"source", "cutout", "prettified"}
+        for kind, asset in assets.items():
+            data = storage.read(asset.storage_path)
+            assert asset.meta and asset.meta["sha256"] == hashlib.sha256(data).hexdigest()
+            assert f"/{owner}/{item_id}/" in "/" + asset.storage_path
+            if kind == "source":
+                assert data == generated and asset.meta["sha256"] == digest
+                continue
+            signed_read = urlsplit(pack.json()[kind + "_url"])
+            fetched = client.get(signed_read.path + "?" + signed_read.query)
+            assert fetched.status_code == 200 and fetched.content == data
+            with Image.open(io.BytesIO(data)) as processed:
+                processed.verify()
+        intake.append(
             {
-                "subcategory": "fictional tee",
-                "colors": [color],
-                "brand": label,
-                "size_label": "M",
-                "condition": condition,
-                "material": ["cotton"],
+                "item_id": str(item_id),
+                "job_id": str(job_id),
+                "source_sha256": digest,
+                "create": created.status_code,
+                "upload": uploaded.status_code,
+                "states": [queued.json()["state"], done.json()["state"]],
+                "assets": sorted(assets),
+                "prettified_path": urlsplit(pack.json()["prettified_url"]).path,
+                "provider": job.provider,
+                "model_cost": job.cost_micros,
             }
         )
-        patched = client.patch(f"/v1/items/{item_id}/attributes", json=attributes, headers=headers)
-        assert patched.status_code == 200, patched.text
-        # Existing export tests use a production-shaped placeholder asset
-        # key. No asset bytes are generated/uploaded/fetched in this slice.
-        repository.set_asset(
-            item_id,
-            user_id=owner,
-            kind="prettified",
-            storage_path=f"items/{owner}/{item_id}/prettified.png",
-        )
-        job = repository.get_job(job_id, user_id=owner)
-        assert job is not None
-        now = datetime.now(UTC)
-        repository.update_job(
-            replace(
-                job,
-                state=JobState.DONE,
-                progress=1.0,
-                attempts=1,
-                updated_at=now,
-                started_at=now,
-                finished_at=now,
-            )
-        )
-        pack = client.get(f"/v1/items/{item_id}", headers=headers)
-        assert pack.status_code == 200 and pack.json()["attributes"] == patched.json()
-        assert fake.calls == 1
         return {
             "item_id": str(item_id),
             "server_item_id": str(item_id),
@@ -209,14 +291,14 @@ def backend(args):
             "capture_source": "mock",
             "originalColor": "#c2c2ba",
             "prettifiedColor": "#f5f5f0",
-            "attributes": pack.json()["attributes"],
+            "attributes": attributes,
             "on_model_state": "not_requested",
             "on_model_urls": [],
             "vton_status": "queued",
-            "created_at": now.isoformat(),
-            "job_latency_ms": 1,
-            "prettify_latency_ms": 1,
-            "attrs_latency_ms": 1,
+            "created_at": done.json()["created_at"],
+            "job_latency_ms": 0,
+            "prettify_latency_ms": 0,
+            "attrs_latency_ms": 0,
             "retry_count": 0,
         }
 
@@ -258,6 +340,7 @@ def backend(args):
                         UUID(second["item_id"]), user_id=USER
                     ).attributes.condition.value,
                     "foreign_refused": denied.status_code,
+                    "intake": intake,
                 }
 
             server.verification = verification
@@ -370,7 +453,7 @@ Object.defineProperty(navigator, "share", { value: async () => {
 }});
 """
     # Insert only synthetic existing drafts and a local-development identity
-    # in the fresh browser. No credentials are used; no photo exists.
+    # in the fresh browser. No credentials or real photo are used.
     identity_json = json.dumps(
         {
             "version": 1,
@@ -418,7 +501,9 @@ Object.defineProperty(navigator, "share", { value: async () => {
             page.on("download", lambda download: downloads.append(download.suggested_filename))
             try:
                 page.goto(origin + "/")
-                page.get_by_text("SnapList — Synthetic API fixture", exact=True).wait_for()
+                page.get_by_text(
+                    "SnapList — Generated image fixture (no real AI)", exact=True
+                ).wait_for()
                 page.get_by_text("live · anon · Free", exact=True).wait_for()
                 page.get_by_role("button", name="Open Review screen (current)").wait_for()
                 buttons = page.get_by_role("button", name="Export the item you are reviewing")
@@ -477,6 +562,16 @@ Object.defineProperty(navigator, "share", { value: async () => {
                 assert page.get_by_text("Export complete", exact=False).count() == 0
                 assert page.get_by_text("Shared / copied. Export again", exact=True).count() == 0
                 assert verified["foreign_refused"] == 404
+                intake = verified["intake"]
+                assert len(intake) == 3
+                assert len({row["source_sha256"] for row in intake}) == 3
+                assert intake[1]["item_id"] == target
+                picture = urlsplit(rows[0]["PicURL"])
+                assert picture.netloc == urlsplit(origin).netloc and picture.scheme == "http"
+                assert picture.path == intake[1]["prettified_path"] and picture.query
+                assert all(row["states"] == ["queued", "done"] for row in intake)
+                assert all(row["create"] == 202 and row["upload"] == 201 for row in intake)
+                assert all(row["model_cost"] is None for row in intake)
                 patches = [c for c in verified["calls"] if c["method"] == "PATCH"]
                 assert len(patches) == 1 and patches[0]["status"] == 200
                 assert patches[0]["path"] == f"/v1/items/{target}/attributes"
@@ -508,6 +603,10 @@ Object.defineProperty(navigator, "share", { value: async () => {
                     json.dumps(
                         {
                             "connected_fixture_slice": "PASS",
+                            "generated_jpeg_intake_api_and_worker": "PASS (all three)",
+                            "source_and_processed_asset_digests": "validated",
+                            "exported_picture_path": "exact generated item prettified asset",
+                            "model_metrics": "not measured; mask and extraction are stubs",
                             "actual_api_patch": 200,
                             "actual_api_export": 200,
                             "actual_export_clicked_event": 202,
@@ -576,7 +675,7 @@ def orchestrate(args):
                 stderr=subprocess.STDOUT,
             )
             try:
-                for _ in range(100):
+                for _ in range(600):
                     if fixture_file.exists():
                         break
                     if process.poll() is not None:
@@ -610,7 +709,9 @@ def orchestrate(args):
                 assert app.count("<NavProvider>") == 1
                 assert app.count(">SnapList</Text>") == 1
                 app = app.replace("<NavProvider>", '<NavProvider initial="review">')
-                app = app.replace(">SnapList</Text>", ">SnapList — Synthetic API fixture</Text>")
+                app = app.replace(
+                    ">SnapList</Text>", ">SnapList — Generated image fixture (no real AI)</Text>"
+                )
                 (source / "App.tsx").write_text(app)
                 # Expo Constants embeds extra.apiBase in its transform. A
                 # shared Metro cache can reuse an earlier local fixture port;
