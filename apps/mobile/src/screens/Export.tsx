@@ -339,7 +339,7 @@ export function ExportScreen(): JSX.Element {
       <Text style={styles.h}>Export</Text>
       {busy && <Text style={styles.note} accessibilityLiveRegion="polite">An export is finishing. Wait before starting another, even if you left and returned. A server request or OS share already started cannot be recalled.</Text>}
 
-      {showLimitWall ? (
+      {visibleOutcome && showLimitWall ? (
         <PaywallCard
           trigger="export_limit"
           quota={quotaWallInfo ?? drafts.quota}

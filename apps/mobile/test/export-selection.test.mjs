@@ -109,6 +109,27 @@ test("screen wiring carries local reviewed ID and fences the result on the selec
   assert.doesNotMatch(exportSource, /\?\? reviewable\[0\]/);
 });
 
+test("completed quota outcome is hidden when the same Export screen selects another intent", () => {
+  const coordinator = createExportRequestCoordinator();
+  const oldTarget = navigateTo(review, "export", first.item_id);
+  const oldOutcome = exportSelectionFor(selectExportDraft([first, second], oldTarget.exportItemId), "ebay");
+  const lease = coordinator.begin(oldOutcome);
+  assert.ok(lease);
+  assert.equal(coordinator.isCurrent(lease, oldOutcome), true);
+  coordinator.finish(lease); // a current request may already have shown its quota wall
+  assert.equal(coordinator.busy(), false);
+
+  // Programmatic same-route navigation need not run the item picker's
+  // clearOutcome handler. Its new intent must still hide the previous wall.
+  const newTarget = navigateTo(oldTarget, "export", second.item_id);
+  const newOutcome = exportSelectionFor(selectExportDraft([first, second], newTarget.exportItemId), "ebay");
+  assert.equal(sameExportSelection(oldOutcome, newOutcome), false);
+  assert.equal(sameExportSelection(oldOutcome, oldOutcome), true);
+  const exportSource = readFileSync(join(mobileRoot, "src", "screens", "Export.tsx"), "utf8");
+  assert.match(exportSource, /\{visibleOutcome && showLimitWall \? \(/);
+  assert.doesNotMatch(exportSource, /\{showLimitWall \? \(/);
+});
+
 test("same local/server ID does not match changed attributes, photo, asset or readiness", () => {
   const a = { ...first, attributes: { brand: "A" }, photo_sha256: "a", on_model_urls: ["asset-a"] };
   const snapshot = exportSelectionFor(a, "ebay");
