@@ -25,11 +25,12 @@ import {
 } from "./apiCore";
 import { deliveryNotSavedMessage, type CsvDelivery } from "./delivery";
 import { quotaFromErrorDetails, type QuotaInfo } from "./quota";
+import { isSingleItemExport } from "./exportResponse";
 
 /** The file the export produced, with everything the `export_delivered` event needs. */
 export interface DeliveredExport {
   csv: string;
-  /** Data rows in the file (header excluded) — `exported.length` on the wire. */
+  /** Data rows in the validated file (header excluded): exactly one. */
   row_count: number;
   /** UTF-8 byte length of the CSV, for `export_delivered.bytes`. */
   bytes: number;
@@ -70,32 +71,27 @@ export function utf8ByteLength(text: string): number {
 }
 
 /**
- * Turn a resolved `POST /v1/exports` into either a delivered file or an honest failure.
- *
- * A 200 with an empty CSV is treated as a failure: the server only returns 200 when at least one
- * row exported (all-refused is a 422), so an empty body means the response is not a file the
- * seller can use. Emitting `delivered` for it would be exactly the "attempt counted as success"
- * bug the contract forbids.
+ * A resolved single-item export is deliverable only if the response metadata
+ * names exactly our requested item at zero-based row 0, has no refusals and
+ * the CSV contains a header plus exactly one well-formed logical data row.
+ * Runtime JSON is not trusted merely because the transport is typed.
  */
-export function describeExport(batch: ExportBatchResponse): LiveExportOutcome {
-  const csv = typeof batch.csv === "string" ? batch.csv : "";
-  if (csv.length === 0) {
+export function describeExport(batch: unknown, requestedItemId: string): LiveExportOutcome {
+  if (!isSingleItemExport(batch, requestedItemId)) {
     return {
       ok: false,
-      message: "The export came back empty, so no file was produced. Try again.",
+      message: "We couldn't verify the export response, so nothing was shared or copied. Try again.",
     };
   }
   return {
     ok: true,
     delivered: {
-      csv,
-      row_count: Array.isArray(batch.exported) ? batch.exported.length : 0,
-      bytes: utf8ByteLength(csv),
-      requires_manual_columns: Array.isArray(batch.requires_manual_columns)
-        ? batch.requires_manual_columns
-        : [],
-      refused: Array.isArray(batch.refused) ? batch.refused : [],
-      warnings: Array.isArray(batch.warnings) ? batch.warnings : [],
+      csv: batch.csv,
+      row_count: 1,
+      bytes: utf8ByteLength(batch.csv),
+      requires_manual_columns: batch.requires_manual_columns,
+      refused: batch.refused,
+      warnings: batch.warnings,
     },
   };
 }
@@ -187,7 +183,7 @@ export type ExportClient = Pick<ApiClient, "createExport">;
  *   1. `export_clicked` fires FIRST, before the request — it records the attempt, and the
  *      unmatched-click gap is the export-failure rate. A click that never reaches the server
  *      still counts as an attempt.
- *   2. `export_delivered` fires ONLY after a non-empty file came back **and** `delivery`
+ *   2. `export_delivered` fires ONLY after a validated single-item file came back **and** `delivery`
  *      resolved as `delivered`. A server JSON body is not a file the seller can take: a
  *      dismissed share sheet or a refused clipboard write emits `export_clicked` alone, which
  *      is exactly the failure the event pair exists to expose.
@@ -240,7 +236,7 @@ export async function runLiveExport(params: {
   }
 
   if (!current()) return stale();
-  const outcome = describeExport(batch);
+  const outcome = describeExport(batch, itemId);
   if (!outcome.ok) {
     return { ok: false, message: outcome.message, quotaExceeded: false };
   }

@@ -49,11 +49,27 @@ Supabase session-change subscription or monotonic identity epoch. The API may
 still be awaiting asynchronous auth resolution when a local lease is invalidated;
 this UI does not cancel dispatch or prevent a request from being sent with changed
 auth after that wait. Server-side authentication, ownership, request idempotency
-and account isolation need separate integration checks. Additionally, the response
-parser currently accepts nonempty CSV without independently verifying that the
-returned exported item IDs and row data exactly match the requested item. The
-lease validates local intent, not server response integrity; backend response
-contract and actual marketplace-file validation remain separate release gates.
+and account isolation need separate integration checks.
+
+The live **single-item** response is checked at runtime before any new native
+share/clipboard action, delivered event or server CSV preview. The exact
+response metadata must name only the requested server item at zero-based
+data-row index 0, have no refusals, and include the required string arrays.
+The CSV must have a nonempty, distinct-column header and one nonempty logical
+data record of matching width, with valid quoted-field escaping. The parser
+handles quoted commas, doubled quotes, embedded LF/CRLF and a terminal record
+delimiter; it refuses malformed quotations, extra/blank data records and
+mismatched column counts. A malformed success response gives only a generic
+failure, not its IDs, metadata or CSV. Valid bytes are preserved verbatim.
+
+This proves metadata reconciliation and structure only: the file can still
+contain a wrong garment's data if the server falsely labels it with the
+requested ID. The client does not independently verify server auth, source-cell
+integrity or marketplace uploadability. Exact marketplace header text is
+mapper-owned, may evolve, and some templates are explicitly unverified
+(CONTRACTS §5); the local guard does not duplicate or claim those headers.
+Backend response and account integrity and marketplace-file validation remain
+separate integration gates.
 
 A request that never settles remains locked for that in-memory session.
 The local CSV preview is expressly an illustration, not a verified live
@@ -62,7 +78,9 @@ marketplace file; mock mode simulates only and writes/publishes nothing.
 Verification: pinned Node 22.23.4/pnpm 12.16.1 locked offline install; full
 mobile tests and TypeScript check. Deferred client/delivery test doubles
 exercise navigation/re-entry, duplicate press, changed and restored garment,
-stale success/error and actual prior delivery completion. Pure tests plus
+stale success/error and actual prior delivery completion. Structural response
+fixtures and the real shared CSV writer (compiled locally) check metadata and
+logical-row guards without a live export. Pure tests plus
 screen-wiring checks do not exercise React Native on a device or real OS
 share/clipboard behavior. No live backend, real photos, external services or
 marketplace publication used.

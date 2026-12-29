@@ -8,7 +8,7 @@
  *   2. `GET /v1/paywall/variant` is read with auth and its `{variant}` is used verbatim; a failed
  *      or malformed read yields no variant (the caller emits no impression), never a guess.
  *   3. `export_clicked` fires on the attempt, BEFORE the request; `export_delivered` fires ONLY
- *      when a non-empty file came back. A 422, a 402, a transport failure, or a 200 with an
+ *      when a validated single-item file came back. A 422, a 402, a transport failure, or a 200 with an
  *      empty CSV all emit `export_clicked` alone — that gap is the export-failure rate
  *      (docs/CONTRACTS.md §7, "attempt is not success").
  *   4. `hasApi` (the mock-vs-live switch) is true exactly when `API_BASE` is non-empty.
@@ -56,6 +56,23 @@ execFileSync(
   ],
   { cwd: mobileRoot, stdio: "pipe" },
 );
+
+// Compile the real shared CSV writer independently; no copied writer or
+// provider call. Its output is the backend's serialization format.
+execFileSync(
+  process.execPath,
+  [
+    nodeRequire.resolve("typescript/bin/tsc"),
+    join(mobileRoot, "..", "..", "packages", "shared", "src", "csv.ts"),
+    "--outDir", join(scratch, "shared-csv"),
+    "--module", "commonjs",
+    "--target", "es2020",
+    "--skipLibCheck",
+    "--strict",
+  ],
+  { cwd: mobileRoot, stdio: "pipe" },
+);
+const { writeCsv } = nodeRequire(join(scratch, "shared-csv", "csv.js"));
 
 const core = nodeRequire(join(scratch, "lib", "apiCore.js"));
 const flow = nodeRequire(join(scratch, "lib", "exportFlow.js"));
@@ -249,10 +266,7 @@ test("a successful export emits export_clicked then export_delivered", async () 
   const client = {
     createExport: async (input) => {
       assert.deepEqual(input, { marketplace: "ebay", item_ids: [ITEM_ID] });
-      return batch({ csv: "h\nr1\nr2", exported: [
-        { item_id: ITEM_ID, row_index: 0 },
-        { item_id: ITEM_ID, row_index: 1 },
-      ] });
+      return batch({ csv: "h\nr1" });
     },
   };
 
@@ -271,7 +285,7 @@ test("a successful export emits export_clicked then export_delivered", async () 
   // The file was handed over (the injected action ran) before `delivered` could fire.
   assert.equal(calls.length, 1);
   assert.match(calls[0].title, /ebay/i);
-  assert.equal(calls[0].csv, "h\nr1\nr2");
+  assert.equal(calls[0].csv, "h\nr1");
   assert.deepEqual(events.map((e) => e.event), ["export_clicked", "export_delivered"]);
 
   const [clicked, delivered] = events;
@@ -282,9 +296,9 @@ test("a successful export emits export_clicked then export_delivered", async () 
 
   assert.equal(delivered.item_id, ITEM_ID);
   assert.equal(delivered.marketplace, "ebay");
-  // row_count is the file's data rows, not the requested count.
-  assert.equal(delivered.row_count, 2);
-  assert.equal(delivered.bytes, utf8ByteLength("h\nr1\nr2"));
+  // The response metadata and logical CSV row count both reconcile to one.
+  assert.equal(delivered.row_count, 1);
+  assert.equal(delivered.bytes, utf8ByteLength("h\nr1"));
   assert.ok(delivered.delivery_latency_ms >= 0);
 });
 
@@ -401,7 +415,7 @@ test("a 200 with an empty CSV is not a delivered file", async () => {
   assert.equal(calls.length, 0);
   assert.deepEqual(events.map((e) => e.event), ["export_clicked"]);
   // describeExport agrees when called directly.
-  assert.equal(describeExport(batch({ csv: "" })).ok, false);
+  assert.equal(describeExport(batch({ csv: "" }), ITEM_ID).ok, false);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -659,4 +673,130 @@ test("already invalid export intent makes no server call, no delivery and no eve
   assert.equal(serverCalls, 0);
   assert.equal(calls.length, 0);
   assert.deepEqual(events, []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Single-item response integrity: runtime metadata + logical CSV records.
+// No live exports. Fixtures are fictional strings, not marketplace files.
+// ---------------------------------------------------------------------------------------------
+
+test("one validated item can contain quoted commas, doubled quotes and multiline description", async () => {
+  const csv = 'Title,Description,Optional\r\n"Blue, cotton","Line one\nLine ""two""\r\nLine three",\r\n';
+  const valid = batch({ csv, requires_manual_columns: ["optional"], warnings: ["manual review"] });
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const result = await runLiveExport({
+    client: { createExport: async () => valid }, itemId: ITEM_ID, marketplace: "ebay", sink, delivery,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].csv, csv, "valid original bytes are not reconstructed or normalized");
+  assert.equal(result.delivered.row_count, 1);
+  assert.equal(result.delivered.bytes, utf8ByteLength(csv));
+  assert.deepEqual(result.delivered.requires_manual_columns, ["optional"]);
+  assert.deepEqual(result.delivered.warnings, ["manual review"]);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked", "export_delivered"]);
+  assert.equal(events[1].row_count, 1);
+});
+
+test("structural CSV guard accepts quoted header, trailing empty field, CRLF and LF termination", () => {
+  for (const csv of [
+    '"Title",Description\r\nBlue,""\r\n',
+    '"Title, label",Description\nBlue,\n',
+    'Title,Description\r\nBlue,',
+    'Title,Description\nBlue,"quote: "" and comma: ,"',
+    'Title,Description\r\nBlue,"CR\ronly in a quoted cell"\r\n',
+  ]) {
+    const result = describeExport(batch({ csv }), ITEM_ID);
+    assert.equal(result.ok, true, csv);
+    assert.equal(result.delivered.csv, csv);
+    assert.equal(result.delivered.row_count, 1);
+  }
+});
+
+test("shared CSV writer output retains exactly one logical row and original bytes", () => {
+  for (const description of ['Blue, cotton', 'Quote "in" title', 'Line one\nLine two',
+    'Line one\r\nLine two', '"', '', ' padded ']) {
+    const csv = writeCsv(["Title", "Description", "Optional"], [["Fictional garment", description, null]]);
+    const result = describeExport(batch({ csv }), ITEM_ID);
+    assert.equal(result.ok, true);
+    assert.equal(result.delivered.csv, csv);
+    assert.equal(result.delivered.row_count, 1);
+  }
+});
+
+test("wrong or malformed single-item metadata fails closed before delivery or preview", async () => {
+  const foreignId = "99999999-9999-4999-8999-999999999999";
+  const privateCsv = "Title,Description\nUnexpected,private-fixture-value";
+  const invalid = [
+    null, undefined, [], "not JSON object", {},
+    batch({ csv: privateCsv, exported: [{ item_id: foreignId, row_index: 0 }] }),
+    batch({ csv: privateCsv, exported: [] }),
+    batch({ csv: privateCsv, exported: [null] }),
+    batch({ csv: privateCsv, exported: [{ item_id: ITEM_ID, row_index: 1 }] }),
+    batch({ csv: privateCsv, exported: [{ item_id: ITEM_ID, row_index: "0" }] }),
+    batch({ csv: privateCsv, exported: [{ item_id: ITEM_ID }] }),
+    batch({ csv: privateCsv, exported: [{ item_id: ITEM_ID, row_index: 0, foreign: foreignId }] }),
+    batch({ csv: privateCsv, exported: [{ item_id: ITEM_ID, row_index: 0 }, { item_id: ITEM_ID, row_index: 1 }] }),
+    batch({ csv: privateCsv, exported: [{ item_id: ITEM_ID, row_index: 0 }, { item_id: foreignId, row_index: 1 }] }),
+    batch({ csv: privateCsv, refused: [{ item_id: ITEM_ID, reason: "insufficient_data", fields: [] }] }),
+    batch({ csv: privateCsv, refused: [{ item_id: foreignId, reason: "insufficient_data", fields: [] }] }),
+    batch({ csv: privateCsv, refused: null }),
+    batch({ csv: privateCsv, warnings: null }),
+    batch({ csv: privateCsv, warnings: [{ privateValue: "private-fixture-value" }] }),
+    batch({ csv: privateCsv, requires_manual_columns: ["valid", 1] }),
+    batch({ csv: privateCsv, requires_manual_columns: undefined }),
+    batch({ csv: privateCsv, warnings: undefined }),
+    batch({ csv: privateCsv, warnings: Array(1) }),
+    batch({ csv: privateCsv, stray: foreignId }),
+    batch({ csv: 42 }),
+  ];
+  for (const bad of invalid) {
+    const { events, sink } = sinkRecorder();
+    const { delivery, calls } = delivering();
+    const result = await runLiveExport({
+      client: { createExport: async () => bad }, itemId: ITEM_ID, marketplace: "ebay", sink, delivery,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.quotaExceeded, false);
+    assert.equal(result.fileProduced, undefined);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+    assert.match(result.message, /couldn't verify the export response/i);
+    assert.doesNotMatch(JSON.stringify(result), /private-fixture-value/);
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(foreignId));
+  }
+});
+
+test("invalid CSV records fail closed despite correct row metadata", async () => {
+  const invalid = [
+    "", "Title,Description", "Title,Description\r\n", "Title,Description\n\n",
+    "Title,Description\nBlue", "Title,Description\nBlue,extra,cell",
+    "Title,Description\nBlue,row\nRed,foreign-row",
+    "Title,Description\r\nBlue,row\r\n\r\n",
+    'Title,Description\nBlue,"unclosed',
+    'Title,Description\nBlue,un"quoted',
+    'Title,Description\nBlue,"closed"junk',
+    'Title,Description\nBlue,"closed" ',
+    'Title,Description\nBlue,"closed""',
+    "Title,Description\rBlue,row",
+    "Title,Description\n,",
+    "Title,Description\n ,  ",
+    "Title,\nBlue,row",
+    "Title,Title\nBlue,row",
+    "Title,Description\nBlue,private\0fixture",
+  ];
+  for (const csv of invalid) {
+    const { events, sink } = sinkRecorder();
+    const { delivery, calls } = delivering();
+    const result = await runLiveExport({
+      client: { createExport: async () => batch({ csv }) },
+      itemId: ITEM_ID, marketplace: "poshmark", sink, delivery,
+    });
+    assert.equal(result.ok, false, JSON.stringify(csv));
+    assert.equal(result.fileProduced, undefined);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+    assert.equal(result.message, "We couldn't verify the export response, so nothing was shared or copied. Try again.");
+  }
 });
