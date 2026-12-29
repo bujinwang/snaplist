@@ -34,6 +34,56 @@ export interface ApiAuthCredentials {
   userId: string | null;
 }
 
+/** Local-only cancellation; no request was handed to fetch by the guarded path. */
+export class ExportDispatchCancelled extends Error {
+  constructor() {
+    super("Export intent changed before dispatch.");
+    this.name = "ExportDispatchCancelled";
+  }
+}
+
+/** Local observed identity and selection, never serialized into a wire request. */
+export interface ExportDispatchGuard {
+  isCurrent: () => boolean;
+  /** Undefined means the caller has not supplied an observed identity. */
+  expectedUserId?: string | null;
+}
+
+export interface ExportAuthSource {
+  /** Local source for an access token; token ownership is verified by the server. */
+  getAccessToken: () => Promise<string | null>;
+  /** AuthProvider-observed local user ID, not provider verification. */
+  getUserId: () => string | null;
+}
+
+export interface ExportAuthSnapshot {
+  credentials: ApiAuthCredentials;
+  /** Re-check the same source and observed local identity immediately before fetch. */
+  isCurrent: () => boolean;
+}
+
+/**
+ * Resolve credentials against one observed local auth source. A configuration
+ * revision also detects replacement/restoration of the source during the
+ * await. This is not JWT identity validation or a provider session epoch.
+ */
+export async function captureExportAuth(
+  readSource: () => { source: ExportAuthSource | null; revision: number },
+): Promise<ExportAuthSnapshot> {
+  const initial = readSource();
+  const source = initial.source;
+  if (!source) throw new ExportDispatchCancelled();
+  const userId = source.getUserId();
+  const isCurrent = () => {
+    const latest = readSource();
+    return latest.source === source && latest.revision === initial.revision &&
+      source.getUserId() === userId;
+  };
+  const accessToken = await source.getAccessToken();
+  if (!isCurrent()) throw new ExportDispatchCancelled();
+  return { credentials: { accessToken, userId }, isCurrent };
+}
+
 // ---------------------------------------------------------------------------
 // Wire response types (hand-written mirrors of apps/api/schemas.py)
 // ---------------------------------------------------------------------------
@@ -345,6 +395,8 @@ export interface RequestJsonOptions {
   headers?: Record<string, string>;
   fetchImpl?: FetchLike;
   signal?: AbortSignal;
+  /** Optional export-only fence; evaluated after building the request, before fetch. */
+  beforeDispatch?: () => boolean;
 }
 
 /**
@@ -372,13 +424,20 @@ export async function requestJson<T>(
 
   let response: Response;
   try {
-    response = await fetchImpl(url, {
+    const init: RequestInit = {
       method,
       headers,
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
-    });
+    };
+    // No await between this check and handing the request to fetch. This
+    // does not cancel any request that a prior call already dispatched.
+    if (options.beforeDispatch && !options.beforeDispatch()) {
+      throw new ExportDispatchCancelled();
+    }
+    response = await fetchImpl(url, init);
   } catch (error) {
+    if (error instanceof ExportDispatchCancelled) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new ApiError(0, "internal", `Network request failed: ${message}`);
   }
@@ -409,6 +468,8 @@ export interface ApiClientConfig {
   baseUrl: string;
   /** Resolved per request: an access token can expire, and the mock session can change. */
   getAuth?: () => ApiAuthCredentials | Promise<ApiAuthCredentials>;
+  /** Only the guarded export path uses this source-paired local auth snapshot. */
+  getExportAuth?: () => ExportAuthSnapshot | Promise<ExportAuthSnapshot>;
   fetchImpl?: FetchLike;
 }
 
@@ -436,9 +497,10 @@ export interface ApiClient {
   requestOnModel(itemId: string): Promise<OnModelResponse>;
   /**
    * `POST /v1/exports`. A 200 is a file (possibly partial); an all-refused batch is a 422, so a
-   * resolved promise here always carries at least one exported row.
+   * successful server response should carry at least one exported row. Runtime export
+   * validation is handled separately; the optional local guard is not sent on the wire.
    */
-  createExport(input: CreateExportInput): Promise<ExportBatchResponse>;
+  createExport(input: CreateExportInput, guard?: ExportDispatchGuard): Promise<ExportBatchResponse>;
   /**
    * `GET /v1/paywall/variant`. The account, not the client, chooses the variant; a caller cannot
    * influence it. Read it once per paywall show — the server assigns on first sight and is sticky.
@@ -460,16 +522,33 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
   async function call<T>(
     method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
     path: string,
-    options: { body?: unknown; headers?: Record<string, string> } = {},
+    options: { body?: unknown; headers?: Record<string, string>; exportGuard?: ExportDispatchGuard } = {},
   ): Promise<T> {
+    const guard = options.exportGuard;
+    let beforeDispatch: (() => boolean) | undefined;
+    let resolvedHeaders: Record<string, string>;
+    if (guard) {
+      // Only exports with an explicit local guard take this branch. Other
+      // endpoints preserve their existing request/auth-resolution behavior.
+      if (!guard.isCurrent()) throw new ExportDispatchCancelled();
+      const snapshot: ExportAuthSnapshot = config.getExportAuth
+        ? await config.getExportAuth()
+        : { credentials: config.getAuth ? await config.getAuth() : NO_AUTH, isCurrent: () => true };
+      resolvedHeaders = buildAuthHeaders(snapshot.credentials);
+      beforeDispatch = () => guard.isCurrent() && snapshot.isCurrent() &&
+        (guard.expectedUserId === undefined || snapshot.credentials.userId === guard.expectedUserId);
+    } else {
+      resolvedHeaders = await authHeaders();
+    }
     const headers = {
-      ...(await authHeaders()),
+      ...resolvedHeaders,
       ...(options.headers ?? {}),
     };
     return requestJson<T>(joinApiUrl(baseUrl, path), {
       method,
       body: options.body,
       headers,
+      ...(beforeDispatch ? { beforeDispatch } : {}),
       ...(fetchImpl ? { fetchImpl } : {}),
     });
   }
@@ -532,8 +611,8 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
       );
     },
 
-    createExport(input) {
-      return call<ExportBatchResponse>("POST", "/v1/exports", { body: input });
+    createExport(input, guard) {
+      return call<ExportBatchResponse>("POST", "/v1/exports", { body: input, exportGuard: guard });
     },
 
     getPaywallVariant() {
