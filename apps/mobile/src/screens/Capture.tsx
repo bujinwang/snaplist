@@ -2,7 +2,8 @@
  * E6-T2 (single capture) + E6-T6 (batch capture).
  *
  * A quad-guide overlay frames the garment. Behind it is a REAL `expo-camera` preview when the
- * device has a camera and permission, and the styled mock preview otherwise — the screen says
+ * device has a camera and permission (except explicit browser mock mode), and the styled mock
+ * preview otherwise — the screen says
  * which one is live instead of pretending (`lib/captureFallback.ts` decides, and its note is
  * rendered verbatim). The shutter calls `takePictureAsync`, persists the frame and hands its
  * URI + byte description to the draft pipeline as `source_uri` (E6-T2).
@@ -22,13 +23,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from "react-native";
-import { CameraView, useCameraPermissions } from "expo-camera";
+import type { CameraView } from "expo-camera";
+import CaptureCameraBoundary from "./CaptureCameraBoundary";
+import type { CaptureCameraPort } from "./captureCameraTypes";
 
 import { useDrafts } from "../offline/DraftsProvider";
 import { useNav } from "../navigation/NavContext";
@@ -36,17 +38,17 @@ import { PaywallCard } from "./Paywall";
 import { failureCopy } from "../lib/failureCopy";
 import {
   decideCaptureSource,
-  resolveCameraAvailability,
-  type CapturePlatform,
 } from "../lib/captureFallback";
 import { CaptureMode, DraftItem } from "../lib/types";
-
-type CameraAvailability = boolean | null;
 
 /** What the screen is doing with the shutter right now. */
 type ShutterState = "idle" | "capturing" | "saving";
 
 export function CaptureScreen(): JSX.Element {
+  return <CaptureCameraBoundary>{camera => <CaptureContent camera={camera} />}</CaptureCameraBoundary>;
+}
+
+function CaptureContent({ camera }: { camera: CaptureCameraPort }): JSX.Element {
   const drafts = useDrafts();
   const nav = useNav();
   const [mode, setMode] = useState<CaptureMode>("single");
@@ -56,28 +58,8 @@ export function CaptureScreen(): JSX.Element {
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [mountError, setMountError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
-  const [cameraAvailable, setCameraAvailable] = useState<CameraAvailability>(null);
-  const [permission, requestPermission] = useCameraPermissions();
+  const { cameraAvailable, permission, requestPermission, Camera, forcedDemo } = camera;
   const cameraRef = useRef<CameraView | null>(null);
-
-  // Probe once. The result is only authoritative on web: expo-camera 15 does not implement
-  // `isAvailableAsync` on iOS/Android, so there it rejects on every device — see
-  // `resolveCameraAvailability`. A throw is never an unhandled rejection.
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      let probe: boolean | null = null;
-      try {
-        probe = await CameraView.isAvailableAsync();
-      } catch {
-        probe = null;
-      }
-      if (active) setCameraAvailable(resolveCameraAvailability(Platform.OS as CapturePlatform, probe));
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const decision = decideCaptureSource({
     cameraAvailable,
@@ -85,13 +67,14 @@ export function CaptureScreen(): JSX.Element {
       ? { granted: permission.granted, canAskAgain: permission.canAskAgain }
       : null,
     mountError,
+    forcedDemo,
   });
   // "Camera is the intended source" vs "the preview is actually up". The decision can say
   // `camera` while the permission answer is still in flight; nothing may be photographed then.
   const cameraChosen = decision.kind === "camera";
   const permissionGranted = permission !== null && permission.granted;
   const checking = cameraChosen && permission === null;
-  const cameraLive = cameraChosen && permissionGranted && !mountError;
+  const cameraLive = cameraChosen && permissionGranted && !mountError && Camera !== null;
 
   // Ask once, on mount, only when a camera exists and the answer is not a hard denial.
   const askedRef = useRef(false);
@@ -201,8 +184,8 @@ export function CaptureScreen(): JSX.Element {
 
       {/* Camera preview (real when available) + quad guide */}
       <View style={styles.camera}>
-        {cameraLive ? (
-          <CameraView
+        {cameraLive && Camera ? (
+          <Camera
             ref={cameraRef}
             style={StyleSheet.absoluteFill}
             facing="back"

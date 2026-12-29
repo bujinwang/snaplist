@@ -461,26 +461,33 @@ test("storageImportsExpoFileSystemStatically", () => {
   );
 });
 
-/** A static ESM import of expo-camera — the real capture path (E6-T2). */
-const STATIC_EXPO_CAMERA_IMPORT = /\bfrom\s+["']expo-camera["']/;
+/** Native loader must stay statically reachable. A type import is not a runtime import. */
+const STATIC_EXPO_CAMERA_IMPORT = /\bimport\s+(?!type\b)\{[^}]*CameraView[^}]*\}\s+from\s+["']expo-camera["']/;
 
-test("theCaptureScreenImportsExpoCameraStatically", () => {
-  // Same reasoning as the storage guard: `expo export` is what proves the native module lands
-  // in the Metro graph, but a static import is what Metro can follow at all. A runtime lookup
-  // would typecheck and then fail on the one screen the ticket is about.
+test("native capture camera adapter remains in the static Metro graph", () => {
   assert.ok(STATIC_EXPO_CAMERA_IMPORT.test('import { CameraView } from "expo-camera";'));
+  assert.ok(!STATIC_EXPO_CAMERA_IMPORT.test('import type { CameraView } from "expo-camera";'));
   assert.ok(!STATIC_EXPO_CAMERA_IMPORT.test('const name = "expo-camera";'));
+  const capture = readFileSync(join(srcRoot, "screens", "Capture.tsx"), "utf8");
+  const nativeBoundary = readFileSync(join(srcRoot, "screens", "CaptureCameraBoundary.tsx"), "utf8");
+  const liveAdapter = readFileSync(join(srcRoot, "screens", "LiveCameraBoundary.tsx"), "utf8");
+  assert.match(capture, /import CaptureCameraBoundary from "\.\/CaptureCameraBoundary"/);
+  assert.match(nativeBoundary, /export \{ default \} from "\.\/LiveCameraBoundary"/);
+  assert.match(liveAdapter, STATIC_EXPO_CAMERA_IMPORT);
+  assert.match(liveAdapter, /useCameraPermissions\s*\(/);
+  assert.match(capture, /takePictureAsync\s*\(/, "the shutter must call takePictureAsync");
+  assert.match(capture, /enableTorch=/, "the torch must use the real camera prop");
+});
 
-  const capturePath = join(srcRoot, "screens", "Capture.tsx");
-  const content = readFileSync(capturePath, "utf8");
-  assert.match(
-    content,
-    STATIC_EXPO_CAMERA_IMPORT,
-    `${rel(capturePath)} must import expo-camera statically`,
-  );
-  // The shutter must actually call the camera, not simulate one.
-  assert.match(content, /takePictureAsync\s*\(/, "the shutter must call takePictureAsync");
-  assert.match(content, /enableTorch=/, "the torch must use the real camera prop");
+test("explicit web mock path cannot statically evaluate the SDK camera worker", () => {
+  const webBoundary = readFileSync(join(srcRoot, "screens", "CaptureCameraBoundary.web.tsx"), "utf8");
+  assert.doesNotMatch(webBoundary, STATIC_EXPO_CAMERA_IMPORT);
+  assert.doesNotMatch(webBoundary, /from ["']\.\/LiveCameraBoundary["']/);
+  assert.match(webBoundary, /lazy\(\(\) => import\("\.\/LiveCameraBoundary"\)\)/);
+  assert.match(webBoundary, /if \(!hasApi\) \{[\s\S]*?demoCamera[\s\S]*?\}\s*return <Suspense/);
+  assert.match(webBoundary, /if \(!hasApi\) \{[\s\S]*?return <>\{props\.children\(demoCamera\)\}<\/>;/);
+  assert.match(webBoundary, /Camera: null,/);
+  assert.match(webBoundary, /forcedDemo: true,/);
 });
 
 test("theCameraPermissionPluginIsConfigured", () => {

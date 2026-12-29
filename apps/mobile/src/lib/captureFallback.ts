@@ -16,7 +16,8 @@ export type CaptureFallbackReason =
   | "permission_denied"
   | "permission_blocked"
   | "camera_unavailable"
-  | "camera_error";
+  | "camera_error"
+  | "offline_demo";
 
 /** The subset of expo-camera's `PermissionResponse` this decision needs. */
 export interface CameraPermissionSnapshot {
@@ -53,6 +54,8 @@ export function resolveCameraAvailability(
 }
 
 export interface CaptureSourceInput {
+  /** Browser-only explicit mock mode must never use/request a physical camera. */
+  forcedDemo?: boolean;
   /**
    * Whether a camera can be used at all — normally `resolveCameraAvailability(...)`. `null`
    * means "not known yet"; it is deliberately NOT treated as available.
@@ -80,6 +83,8 @@ export const FALLBACK_NOTE: Record<CaptureFallbackReason, string> = {
     "Camera access is blocked for SnapList. Capture is using the demo camera — enable the camera in Settings to shoot real photos.",
   camera_unavailable:
     "No camera is available on this device, so Capture is using the demo camera. Nothing is photographed or uploaded.",
+  offline_demo:
+    "Web mock mode: Capture adds a sample item only. No camera is accessed, photo taken, or image uploaded.",
   camera_error:
     "The camera could not start, so Capture is using the demo camera. Nothing is photographed or uploaded.",
 };
@@ -87,7 +92,8 @@ export const FALLBACK_NOTE: Record<CaptureFallbackReason, string> = {
 /**
  * Decide whether the shutter uses the camera or the mock path.
  *
- * Order matters and is part of the contract:
+ * Order matters:
+ *   0. explicit offline web demo outranks device state and permission;
  *   1. a mount error means the preview is dead even if the probe said "available";
  *   2. an unavailable / unprobeable camera is a fallback, never a silent success;
  *   3. no permission answer yet is NOT a fallback — the screen is still checking, and the
@@ -96,6 +102,9 @@ export const FALLBACK_NOTE: Record<CaptureFallbackReason, string> = {
  *      and `permission_blocked` once it does not (Settings is the only way back).
  */
 export function decideCaptureSource(input: CaptureSourceInput): CaptureSourceDecision {
+  if (input.forcedDemo) {
+    return { kind: "mock", reason: "offline_demo", note: FALLBACK_NOTE.offline_demo };
+  }
   if (input.mountError) {
     return { kind: "mock", reason: "camera_error", note: FALLBACK_NOTE.camera_error };
   }
