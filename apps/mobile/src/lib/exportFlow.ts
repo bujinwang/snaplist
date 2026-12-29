@@ -202,10 +202,18 @@ export async function runLiveExport(params: {
   sink: ExportEventSink;
   delivery: CsvDelivery;
   now?: () => number;
+  /** False once the original local export intent is no longer current. */
+  isCurrent?: () => boolean;
 }): Promise<LiveExportResult> {
   const { client, itemId, marketplace, sink, delivery } = params;
   const now = params.now ?? (() => Date.now());
   const start = now();
+  const current = params.isCurrent ?? (() => true);
+  const stale = (): LiveExportResult => ({
+    ok: false, message: "Export selection changed. No new delivery was initiated.",
+    quotaExceeded: false, cancelled: true,
+  });
+  if (!current()) return stale();
 
   // "tap -> rows previewed" (docs/PLAN.md). The preview is already on screen when the seller
   // taps, so this is the elapsed time to the request; it is the same near-zero number the mock
@@ -222,6 +230,7 @@ export async function runLiveExport(params: {
     const input: CreateExportInput = { marketplace, item_ids: [itemId] };
     batch = await client.createExport(input);
   } catch (error) {
+    if (!current()) return stale();
     return {
       ok: false,
       message: describeExportFailure(error),
@@ -230,6 +239,7 @@ export async function runLiveExport(params: {
     };
   }
 
+  if (!current()) return stale();
   const outcome = describeExport(batch);
   if (!outcome.ok) {
     return { ok: false, message: outcome.message, quotaExceeded: false };
@@ -240,6 +250,12 @@ export async function runLiveExport(params: {
     csv: file.csv,
     title: `SnapList ${marketplace} CSV`,
   });
+  // An OS action already invoked cannot in general be recalled. Do not
+  // attribute its completion to a changed or abandoned selection.
+  if (!current()) return {
+    ok: false, message: "Export selection changed during delivery. Check any share or clipboard action already started.",
+    quotaExceeded: false, cancelled: true,
+  };
   if (handedOver.status !== "delivered") {
     // The file exists server-side but the seller does not have it. No `export_delivered`.
     return {

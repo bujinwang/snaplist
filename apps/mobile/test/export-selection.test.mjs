@@ -23,11 +23,14 @@ execFileSync(
     nodeRequire.resolve("typescript/bin/tsc"),
     join("src", "navigation", "routeState.ts"),
     join("src", "lib", "exportSelection.ts"),
+    join("src", "lib", "exportRequest.ts"),
+    join("src", "lib", "exportFlow.ts"),
     "--outDir", scratch,
     "--rootDir", "src",
     "--module", "commonjs",
     "--target", "es2020",
     "--skipLibCheck",
+    "--strict",
     "--esModuleInterop",
     "--moduleResolution", "node",
   ],
@@ -37,6 +40,9 @@ execFileSync(
 const { navigateTo } = nodeRequire(join(scratch, "navigation", "routeState.js"));
 const { selectExportDraft, exportSelectionFor, sameExportSelection } =
   nodeRequire(join(scratch, "lib", "exportSelection.js"));
+
+const { createExportRequestCoordinator } = nodeRequire(join(scratch, "lib", "exportRequest.js"));
+const { runLiveExport } = nodeRequire(join(scratch, "lib", "exportFlow.js"));
 
 const first = { item_id: "local-a", server_item_id: "server-a", status: "done" };
 const second = { item_id: "local-b", server_item_id: "server-b", status: "done" };
@@ -94,6 +100,91 @@ test("screen wiring carries local reviewed ID and fences the result on the selec
   assert.match(exportSource, /sameExportSelection\(/);
   assert.match(exportSource, /selectedDelivered\?\.csv \?\? previewCsv/);
   assert.match(exportSource, /const serverItemId = item\.server_item_id/);
-  assert.match(exportSource, /exportInFlight\.current/);
+  assert.match(exportSource, /coordinator\.busy\(\)/);
+  assert.match(exportSource, /subscribeItemChanges\(/);
+  assert.match(exportSource, /isCurrent: \(\) => isLeaseCurrent\(lease\)/);
+  const navSource = readFileSync(join(mobileRoot, "src", "navigation", "NavContext.tsx"), "utf8");
+  assert.match(navSource, /useState\(createExportRequestCoordinator\)/);
+  assert.match(navSource, /exportRequests\.invalidate\(\)/);
   assert.doesNotMatch(exportSource, /\?\? reviewable\[0\]/);
+});
+
+test("same local/server ID does not match changed attributes, photo, asset or readiness", () => {
+  const a = { ...first, attributes: { brand: "A" }, photo_sha256: "a", on_model_urls: ["asset-a"] };
+  const snapshot = exportSelectionFor(a, "ebay");
+  for (const changed of [
+    { ...a, attributes: { brand: "B" } },
+    { ...a, photo_sha256: "b" },
+    { ...a, on_model_urls: ["asset-b"] },
+    { ...a, server_job_id: "job-new" },
+    { ...a, status: "running" },
+    { ...a, blocked_by_quota: true },
+  ]) assert.equal(sameExportSelection(snapshot, exportSelectionFor(changed, "ebay")), false);
+  assert.equal(sameExportSelection(snapshot, exportSelectionFor({ ...a }, "ebay")), true);
+});
+
+test("global single-flight lease persists across navigation until the old promise drains", () => {
+  const coordinator = createExportRequestCoordinator();
+  const a = exportSelectionFor(first, "ebay");
+  const b = exportSelectionFor(second, "vinted");
+  const busyStates = [];
+  const unsubscribe = coordinator.subscribe(() => busyStates.push(coordinator.busy()));
+  const old = coordinator.begin(a);
+  assert.ok(old);
+  assert.equal(coordinator.begin(a), null); // rapid duplicate press
+  coordinator.invalidate(); // synchronous route departure
+  assert.equal(coordinator.isCurrent(old, a), false); // re-entry does not revive
+  assert.equal(coordinator.begin(b), null); // new mount must wait even if selection is different
+  coordinator.finish(old);
+  const next = coordinator.begin(b);
+  assert.ok(next);
+  coordinator.finish(old); // obsolete cleanup cannot unlock the new lease
+  assert.equal(coordinator.busy(), true);
+  assert.equal(coordinator.isCurrent(next, b), true);
+  coordinator.finish(next);
+  unsubscribe();
+  assert.deepEqual(busyStates, [true, false, true, false]);
+});
+
+test("a changed then restored garment cannot revive an invalidated request", () => {
+  const coordinator = createExportRequestCoordinator();
+  const a = exportSelectionFor(first, "ebay");
+  const lease = coordinator.begin(a);
+  assert.equal(coordinator.isCurrent(lease, exportSelectionFor({ ...first, attributes: { brand: "changed" } }, "ebay")), false);
+  assert.equal(coordinator.isCurrent(lease, a), false);
+  assert.equal(coordinator.busy(), true);
+  coordinator.finish(lease);
+  assert.equal(coordinator.busy(), false);
+});
+
+test("abandoned export retains lock across re-entry and never delivers old response", async () => {
+  const coordinator = createExportRequestCoordinator();
+  let current = exportSelectionFor(first, "ebay");
+  const lease = coordinator.begin(current);
+  let resolveOld;
+  const pending = new Promise(resolve => { resolveOld = resolve; });
+  const events = [];
+  const handedOver = [];
+  const running = runLiveExport({
+    client: { createExport: () => pending },
+    itemId: first.server_item_id,
+    marketplace: "ebay",
+    sink: { clicked: () => events.push("clicked"), delivered: () => events.push("delivered") },
+    delivery: { deliver: async input => { handedOver.push(input); return { status: "delivered" }; } },
+    isCurrent: () => coordinator.isCurrent(lease, current),
+  }).finally(() => coordinator.finish(lease));
+  // Leaving and entering a different export screen while the network waits.
+  coordinator.invalidate();
+  current = exportSelectionFor(second, "vinted");
+  assert.equal(coordinator.begin(current), null);
+  resolveOld({ csv: "old garment", exported: [{ item_id:first.server_item_id, row_index:0 }], refused: [] });
+  const result = await running;
+  assert.equal(result.ok,false);
+  assert.equal(handedOver.length,0);
+  assert.deepEqual(events,["clicked"]);
+  assert.equal(coordinator.busy(),false);
+  const next = coordinator.begin(current);
+  assert.ok(next);
+  assert.equal(coordinator.isCurrent(next,current),true);
+  coordinator.finish(next);
 });

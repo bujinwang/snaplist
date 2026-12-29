@@ -582,3 +582,81 @@ test("checkout sends the selected plan and return URLs with auth and an attempt 
   assert.equal(headerValue(init.headers, "authorization"), "Bearer access-token");
   assert.equal(headerValue(init.headers, "idempotency-key"), "attempt-1");
 });
+
+test("leaving Export during pending server request suppresses delivery and stale success", async () => {
+  let active = true;
+  let resolveBatch;
+  const pending = new Promise(resolve => { resolveBatch = resolve; });
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const run = runLiveExport({
+    client: { createExport: () => pending }, itemId: ITEM_ID, marketplace: "ebay",
+    sink, delivery, isCurrent: () => active,
+  });
+  active = false; // route departure or changed garment
+  resolveBatch(batch());
+  const result = await run;
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(result.fileProduced, undefined);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+});
+
+test("invalidation while native share/clipboard is in flight never claims stale delivery", async () => {
+  let active = true;
+  let resolveDelivery;
+  let enteredDelivery;
+  const started = new Promise(resolve => { enteredDelivery = resolve; });
+  const pending = new Promise(resolve => { resolveDelivery = resolve; });
+  const { events, sink } = sinkRecorder();
+  const run = runLiveExport({
+    client: { createExport: async () => batch() }, itemId: ITEM_ID, marketplace: "ebay", sink,
+    delivery: { deliver: () => { enteredDelivery(); return pending; } },
+    isCurrent: () => active,
+  });
+  await started;
+  active = false;
+  resolveDelivery({ status: "delivered" });
+  const result = await run;
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.match(result.message, /already started/);
+  assert.equal(result.fileProduced, undefined);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+});
+
+test("an abandoned quota failure does not surface a stale limit wall", async () => {
+  let active = true;
+  let rejectBatch;
+  const pending = new Promise((_, reject) => { rejectBatch = reject; });
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const run = runLiveExport({
+    client: { createExport: () => pending }, itemId: ITEM_ID, marketplace: "ebay",
+    sink, delivery, isCurrent: () => active,
+  });
+  active = false;
+  rejectBatch(new ApiError(402, "quota_exceeded", "Synthetic obsolete quota failure"));
+  const result = await run;
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(result.quotaExceeded, false);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+});
+
+test("already invalid export intent makes no server call, no delivery and no event", async () => {
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  let serverCalls = 0;
+  const result = await runLiveExport({
+    client: { createExport: async () => { serverCalls++; return batch(); } },
+    itemId: ITEM_ID, marketplace: "ebay", sink, delivery, isCurrent: () => false,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(serverCalls, 0);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events, []);
+});
