@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SnapList generated image fixture</title>
+<style>
+body {max-width: 34rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif;
+color: #17261f; background: #f3f7f4;}
+img {display: block; max-width: 100%; width: 180px; border: 1px solid #839b89;}
+button, a {display: inline-block; padding: .85rem; background: #155b39; color: white; font: inherit;
+border: 0; border-radius: .4rem; cursor: pointer; margin: 1rem 0;}
+[hidden] {display: none;}
+</style>
+</head>
+<body>
+<main>
+<h1>SnapList — generated image fixture</h1>
+<p>Test-only intake adapter, not the real camera. No real AI or customer data.
+The image is a generated schematic; extraction and segmentation use fixtures.
+No model accuracy, latency or cost is measured.</p>
+<img src="/__fixture/generated.jpg" alt="Generated schematic navy tee, fictional FixtureBravo label">
+<button id="start" type="button">Use generated fixture</button>
+<p id="progress" role="status" aria-live="polite">Ready for test intake</p>
+<a id="review" href="/" hidden>Review generated item</a>
+</main>
+<script>
+"use strict";
+const start = document.getElementById("start");
+const progress = document.getElementById("progress");
+const review = document.getElementById("review");
+async function checked(url, opts, status) {
+  // The one disposable test origin only. No authorization tokens or external URLs.
+  const parsed = new URL(url, location.origin);
+  if (parsed.origin !== location.origin) throw Error("Fixture origin mismatch");
+  const response = await fetch(parsed, {...opts, redirect: "error", cache: "no-store"});
+  if (response.status !== status) throw Error("Unexpected fixture status " + response.status);
+  return response;
+}
+start.addEventListener("click", async () => {
+  start.disabled = true;
+  try {
+    const identity = JSON.parse(localStorage.getItem("snaplist.anon-subject.v1"));
+    const jsonHeaders = {"x-snaplist-user-id": identity.user_id, "content-type": "application/json"};
+    const headers = {"x-snaplist-user-id": identity.user_id};
+    const image = await (await checked("/__fixture/generated.jpg", {}, 200)).blob();
+    const created = await (await checked("/v1/items", {
+      method: "POST", headers: jsonHeaders, body: JSON.stringify({filename: "generated-fixture.jpg"})
+    }, 202)).json();
+    const jobPath = "/v1/jobs/" + created.job_id;
+    const queued = await (await checked(jobPath, {headers}, 200)).json();
+    if (queued.state !== "queued" || queued.item_id !== created.item_id) throw Error("Not queued");
+    progress.textContent = "Queued — uploading generated fixture";
+    await checked(created.upload_url, {
+      method: "PUT", headers: {"content-type": "image/jpeg"}, body: image
+    }, 201);
+    progress.textContent = "Uploaded — processing with local test worker (no real AI)";
+    // Explicit test-only trigger: not a production route, no arbitrary item/job selection.
+    await checked("/__fixture/process", {
+      method: "POST", headers: jsonHeaders, body: JSON.stringify({
+        item_id: created.item_id, job_id: created.job_id
+      })
+    }, 200);
+    const done = await (await checked(jobPath, {headers}, 200)).json();
+    if (done.state !== "done" || done.item_id !== created.item_id) throw Error("Not done");
+    const item = await (await checked("/v1/items/" + created.item_id, {headers}, 200)).json();
+    if (item.item_id !== created.item_id || !item.prettified_url || !item.attributes) {
+      throw Error("Incomplete processed fixture");
+    }
+    const drafts = JSON.parse(localStorage.getItem("snaplist.drafts.v1") || "[]");
+    if (drafts.some(row => row.server_item_id === created.item_id)) throw Error("Duplicate fixture");
+    // Explicit synthetic draft adapter for unchanged Review screen; not real Capture.
+    drafts.push({
+      item_id: created.item_id, server_item_id: created.item_id, server_job_id: created.job_id,
+      idempotency_key: created.job_id, capture_mode: "single", status: "done",
+      upload_state: "uploaded", capture_source: "mock", originalColor: "#c2c2ba",
+      prettifiedColor: "#f5f5f0", attributes: item.attributes, on_model_state: "not_requested",
+      on_model_urls: [], vton_status: "queued", created_at: done.created_at, job_latency_ms: 0,
+      prettify_latency_ms: 0, attrs_latency_ms: 0, retry_count: 0
+    });
+    localStorage.setItem("snaplist.drafts.v1", JSON.stringify(drafts));
+    progress.textContent = "Generated item ready for review";
+    review.hidden = false;
+    review.focus();
+  } catch (error) {
+    progress.textContent = "Fixture failed: " + error.message;
+  }
+});
+</script>
+</body>
+</html>
