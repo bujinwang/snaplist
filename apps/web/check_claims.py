@@ -188,18 +188,25 @@ def main() -> int:
     else:
         passes.append("plan claims match the server's enqueue-per-month metering")
 
-    # 3. The honest line carries its ASSUMPTION/not-measured status.
-    #    Look at the hero and the honest section: require at least one status
-    #    marker within 400 chars of the honest line somewhere on the page.
-    idx = lower_text.find(HONEST_LINE)
-    if idx != -1:
-        window = lower_text[max(0, idx - 400) : idx + len(HONEST_LINE) + 400]
-        if any(m in window for m in STATUS_MARKERS):
-            passes.append("honest line is labelled ASSUMPTION / not measured")
-        else:
-            failures.append(
-                "honest line is not labelled ASSUMPTION / not measured near it"
+    # 3. Every occurrence of the honest line carries an assumption label.
+    #    An honest hero must not hide an unqualified repeated claim elsewhere.
+    matches = list(re.finditer(re.escape(HONEST_LINE), lower_text))
+    if matches:
+        unlabelled = [
+            match.start()
+            for match in matches
+            if not any(
+                marker in lower_text[max(0, match.start() - 400) : match.end() + 400]
+                for marker in STATUS_MARKERS
             )
+        ]
+        if unlabelled:
+            failures.append(
+                f"{len(unlabelled)} honest-line occurrence(s) lack a nearby "
+                "ASSUMPTION / not-measured label"
+            )
+        else:
+            passes.append(f"all {len(matches)} honest-line occurrence(s) are labelled")
     else:
         failures.append("cannot check status label: honest line not found")
 
@@ -212,22 +219,22 @@ def main() -> int:
     else:
         passes.append("no fabricated social proof or dark-pattern copy")
 
-    # 5. Checkout links are honest placeholders.
+    # 5. Each checkout/app placeholder is labelled in its own link, not
+    #    merely in a distant footer or neighboring CTA.
     example_links = [
-        a["href"]
-        for a in parser.links
-        if "app.snaplist.example" in a.get("href", "")
+        (link, text)
+        for link, text in zip(parser.links, parser.link_text, strict=True)
+        if "app.snaplist.example" in link.get("href", "")
     ]
     if not example_links:
         passes.append("no placeholder app links to audit")
-    elif "placeholder" in lower_text:
-        passes.append(
-            f"{len(example_links)} placeholder app link(s), disclosed as placeholders in text"
-        )
+    elif all(
+        "launch placeholder" in (text + " " + link.get("aria-label", "")).lower()
+        for link, text in example_links
+    ):
+        passes.append(f"all {len(example_links)} placeholder app links are individually labelled")
     else:
-        failures.append(
-            "app.snaplist.example links exist but the page never calls them placeholders"
-        )
+        failures.append("every app.snaplist.example link must carry a launch placeholder label")
     # No link may claim to be a live Stripe checkout host with a session baked in.
     if re.search(r"checkout\.stripe\.com", raw, flags=re.IGNORECASE):
         failures.append("page links directly to checkout.stripe.com (implies a live flow)")
@@ -240,6 +247,14 @@ def main() -> int:
         passes.append("exactly one <h1>")
     else:
         failures.append(f"expected exactly one <h1>, found {len(h1s)}")
+
+    levels = [int(tag[1]) for tag, _ in parser.headings]
+    if levels and levels[0] == 1 and all(
+        current <= previous + 1 for previous, current in zip(levels, levels[1:], strict=False)
+    ):
+        passes.append("heading hierarchy does not skip levels")
+    else:
+        failures.append("heading hierarchy skips levels or does not start with h1")
 
     missing_alt = [i for i in parser.images if "alt" not in i]
     if missing_alt:

@@ -22,6 +22,13 @@
       }
       * { box-sizing: border-box; }
       html { scroll-behavior: smooth; }
+      @media (prefers-reduced-motion: reduce) {
+        html { scroll-behavior: auto; }
+      }
+      a:focus-visible, button:focus-visible, input:focus-visible {
+        outline: 3px solid var(--accent); outline-offset: 3px;
+      }
+      #baSlider:focus-visible { outline-offset: -4px; }
       body {
         margin: 0;
         background: var(--paper);
@@ -154,8 +161,8 @@
               POST /v1/checkout (E8-T1) and redirect to the returned `checkout_url`; that route
               currently answers 501, so the page links to /pricing rather than faking a session.
           -->
-          <a class="btn btn-primary" href="https://app.snaplist.example/start">Start free — 3 items, no card</a>
-          <a class="btn btn-ghost" href="https://app.snaplist.example/pricing">See plans</a>
+          <a class="btn btn-primary" href="https://app.snaplist.example/start">Start free — 3 items, no card <span class="pill">launch placeholder</span></a>
+          <a class="btn btn-ghost" href="https://app.snaplist.example/pricing">See plans <span class="pill">launch placeholder</span></a>
           <span class="cta-note">Free tier: 3 items a month. The app is not live yet — these buttons are launch placeholders.</span>
         </div>
         <p class="cta-note hero-time">
@@ -320,7 +327,7 @@
               <li>Re-downloads are free</li>
               <li>Resets each month</li>
             </ul>
-            <a class="btn btn-ghost" href="https://app.snaplist.example/start">Start free</a>
+            <a class="btn btn-ghost" href="https://app.snaplist.example/start">Start free <span class="pill">launch placeholder</span></a>
           </div>
           <div class="plan">
             <h3>Starter</h3>
@@ -328,7 +335,7 @@
             <ul>
               <li>100 items per month</li>
               <li>≈ 19¢ per listing</li>
-              <li>eBay, Poshmark &amp; Vinted export</li>
+              <li>eBay CSV export + Poshmark / Vinted copy-assist</li>
               <li>Cancel in two taps</li>
             </ul>
             <!--
