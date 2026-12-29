@@ -277,3 +277,84 @@ The same strict loopback network controls were kept and no real photos,
 providers, accounts or payments used. This is a targeted synthetic browser
 gate, not a WCAG audit, real native camera/OS/share test, live web camera
 approval, actual billing, marketplace upload or production release.
+
+### Connected synthetic browser-to-API fixture (test-only)
+
+The next narrow acceptance slice exercises the actual mobile Review and Export
+screens against the actual FastAPI routers, temporary SQLite repository and
+compiled shared TypeScript marketplace mapper. It does **not** switch the
+production app into a fixture mode or change any frozen wire contract. It
+uses no actual photo, asset image bytes, real AI model, provider, account,
+marketplace, payment or general-purpose network service.
+
+Run from a locked, cached isolated checkout using the existing Node 22.23.4 /
+pnpm 12.16.1, locked Python 3.11 backend environment, and an already installed
+Python Playwright and compatible Chromium:
+
+```sh
+pnpm --filter mobile... --filter @snaplist/shared... install \
+  --offline --frozen-lockfile --ignore-scripts
+pnpm --filter @snaplist/shared build
+/path/to/existing/playwright-python apps/mobile/test/connected-fixture-acceptance.py \
+  --api-python /path/to/locked/api-venv/bin/python \
+  --node /path/to/pinned/node \
+  --chromium /path/to/already-installed/chromium
+```
+
+The runner constructs a disposable scratch copy of the actual Expo mobile
+source and adds only a visible **Synthetic API fixture** title, an initial
+Review route (so configured web never loads the live camera), and an ephemeral
+loopback API origin in the copied app configuration. It refuses a non-empty
+baseline API/provider configuration; the tracked production source/config
+is never edited. Metro's cache is isolated in that run's private temporary
+directory and cleared there because a previous transform can otherwise
+embed an earlier fixture port. The runner confirms that the compiled bundle
+contains the exact current origin before launching its browser, and cleans
+up the scratch build and backend process afterward.
+
+The test backend runs in a separate sanitized environment with a temporary
+HOME/storage directory, explicit local settings, an in-memory SQLite
+repository, and no provider credentials. A loopback-only standard-library
+HTTP bridge admits only the fixture's synthetic local-developer header and
+explicit Review/Export/usage/event routes, then dispatches to the in-process
+actual FastAPI TestClient. This is a test fixture, **not real authentication,
+a deployment method, or a general backend network service**. Preparation
+creates two owned and one foreign synthetic item via the real API, invokes
+the existing FakeExtractor purely for metadata using non-image bytes, and
+inserts placeholder asset keys and completed job rows directly into the
+disposable repository. The real item API returns the resulting validated
+attributes that seed the two owned completed browser drafts. The signed
+asset references are only fixture metadata: no photo/asset payload exists
+or is loaded, and no real pipeline, worker or upload is undertaken.
+A separate synthetic cross-owner export attempt returns 404.
+
+The browser then makes the actual PATCH and export POST using unchanged
+application code. It edits the second draft's condition from good to poor,
+verifies the actual repository's second row changed while the first remains
+untouched, exports exactly that second server item, and checks the mapper's
+single data row, exact response metadata and condition ID 7000. The signed
+URL is not fetched, and no real marketplace import/upload is attempted.
+An injected denying clipboard records the returned synthetic CSV bytes
+only in browser memory, deliberately rejects the actual OS operation, and
+verifies the real UI renders **CSV from the server**, a copy failure and
+no copied/shared success. The actual export_clicked event is accepted (202);
+no export_delivered event is sent. The fixture verification endpoint and all
+request logs are temporary synthetic evidence only.
+
+Observed repeatedly at 390×844 in fresh Chromium: `connected_fixture_slice:
+PASS`, actual PATCH 200, export 200, accepted click event 202, exact second
+item and foreign item 404. No worker/camera/live-camera chunk, asset request,
+rejected fixture route, outbound application/proxy request, browser page
+error, clipboard write, OS share or file download. The strict browser network
+gate and non-forwarding-except-the-single-loopback-origin proxy remain in
+force. The local mock counter is not initialized by the configured fixture
+path. This proof complements, but does not replace, the fully unconfigured
+desktop/phone mock UI acceptance above. It does not verify real capture,
+asset loading, model processing, provider-backed identity, actual share or
+clipboard delivery, cross-account/session isolation, production storage,
+native UI or marketplace compatibility.
+
+Independent supporting checks passed: 27 existing real-mapper API export
+tests on the locked Python fixtures, 239 mobile tests, TypeScript and
+repository-wide Ruff. No new dependency, production configuration, source
+workflow, actual provider or deployment change is part of this test harness.
