@@ -47,7 +47,12 @@ class DenyProxy(SimpleHTTPRequestHandler):
 
 
 TEST_INIT = """
-window.__offlineQA = { cameraCalls: 0, clipboardCalls: 0, shareCalls: 0 };
+window.__offlineQA = { cameraCalls: 0, workerCalls: 0, clipboardCalls: 0, shareCalls: 0 };
+if (window.Worker) {
+  window.Worker = new Proxy(window.Worker, {
+    construct(target, args) { window.__offlineQA.workerCalls++; return Reflect.construct(target, args); }
+  });
+}
 if (navigator.mediaDevices) {
   Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
     configurable: true, value: async () => {
@@ -75,10 +80,11 @@ def check(browser, base, width, height, screenshot_dir):
     context = browser.new_context(viewport={"width": width, "height": height},
                                   accept_downloads=False, permissions=[], service_workers="block")
     context.add_init_script(TEST_INIT)
-    outbound, page_errors, downloads = [], [], []
+    outbound, page_errors, downloads, local_requests = [], [], [], []
 
     def gate(route):
         if route.request.url.startswith(base + "/"):
+            local_requests.append(urlsplit(route.request.url).path)
             route.continue_()
         else:
             outbound.append(route.request.url)
@@ -120,7 +126,7 @@ def check(browser, base, width, height, screenshot_dir):
     try:
         page.goto(base + "/")
         page.get_by_text("mock · anon · Free", exact=True).wait_for()
-        page.get_by_text("Demo camera —", exact=False).wait_for()
+        page.get_by_text("Web mock mode: Capture adds a sample item only.", exact=False).wait_for()
         assert drafts() == [], "Profile must be fresh and synthetic"
         capture_controls = page.get_by_text("Capture", exact=True)
         nav_semantic = capture_controls.first.get_attribute("role") == "button" or capture_controls.first.evaluate("e => e.tagName === 'BUTTON'")
@@ -205,6 +211,7 @@ def check(browser, base, width, height, screenshot_dir):
         assert not downloads
         click_tab("Drafts")
         before = drafts()
+        first_camera_activity = page.evaluate("({camera: window.__offlineQA.cameraCalls, worker: window.__offlineQA.workerCalls})")
         page.reload()
         page.get_by_text("mock · anon · Free", exact=True).wait_for()
         click_tab("Drafts")
@@ -212,12 +219,17 @@ def check(browser, base, width, height, screenshot_dir):
         assert {i["item_id"] for i in drafts()} == {i["item_id"] for i in before}
         assert len(ready(drafts())) == 3
 
+        second_camera_activity = page.evaluate("({camera: window.__offlineQA.cameraCalls, worker: window.__offlineQA.workerCalls})")
+        camera_activity = {key: first_camera_activity[key] + second_camera_activity[key] for key in ("camera", "worker")}
         known_errors = [error for error in page_errors if "jsQR.min.js" in error and "importScripts" in error]
         unexpected_errors = [error for error in page_errors if error not in known_errors]
         assert not unexpected_errors, unexpected_errors
         gaps = []
         if known_errors:
             gaps.append("Expo Camera web QR worker attempts an external CDN load in mock mode; blocked.")
+        camera_chunk_requests = [path for path in local_requests if "LiveCameraBoundary-" in path]
+        if any(camera_activity.values()) or camera_chunk_requests:
+            gaps.append("Explicit web mock mode loaded the live camera chunk, evaluated a worker or requested camera access.")
         if not nav_semantic or not shutter_semantic:
             gaps.append("Capture and shell navigation have no button role in the web accessibility tree.")
         if aria_selected != "true" and aria_pressed != "true":
@@ -230,7 +242,10 @@ def check(browser, base, width, height, screenshot_dir):
             gaps.append("Illustrative export quota resets on route remount; not actual billing/usage validation.")
         return {"viewport": width, "mock_journey": "PASS", "draft_persistence": "PASS",
                 "gaps": gaps, "app_outbound_blocked": outbound,
-                "blocked_worker_errors": len(known_errors), "download_or_os_delivery": False}
+                "blocked_worker_errors": len(known_errors), "camera_activity": camera_activity,
+                "live_camera_chunk_requests": camera_chunk_requests,
+                "offline_camera_boundary": "PASS" if not (outbound or page_errors or any(camera_activity.values()) or camera_chunk_requests) else "BLOCKED",
+                "download_or_os_delivery": False}
     except Exception:
         print(json.dumps({"viewport": width, "body": page.locator("body").inner_text()[:2000],
                           "errors": page_errors, "blocked": outbound}, indent=2), flush=True)
@@ -270,6 +285,7 @@ def main():
             finally:
                 browser.close()
         report = {"results": results, "external_proxy_attempts_blocked": proxy.attempts,
+                  "offline_camera_boundary": "PASS" if not proxy.attempts and all(row["offline_camera_boundary"] == "PASS" for row in results) else "BLOCKED",
                   "strict_offline_release": "BLOCKED" if proxy.attempts or any(row["gaps"] or row["app_outbound_blocked"] for row in results) else "PASS"}
         print(json.dumps(report, indent=2))
         return 1 if report["strict_offline_release"] != "PASS" else 0

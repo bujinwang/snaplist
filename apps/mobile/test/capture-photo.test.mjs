@@ -568,3 +568,17 @@ test("remove_returns_false_when_there_is_no_durable_directory", async () => {
   assert.equal(removed, false);
   assert.equal(state.calls.some((c) => c[0] === "deleteAsync"), false);
 });
+
+test("explicit offline web demo overrides even an available granted physical camera", () => {
+  for (const input of [
+    { cameraAvailable: true, permission: { granted: true, canAskAgain: true }, mountError: null },
+    { cameraAvailable: true, permission: null, mountError: null },
+    { cameraAvailable: true, permission: { granted: false, canAskAgain: true }, mountError: "Unavailable" },
+  ]) {
+    const decision = decideCaptureSource({ ...input, forcedDemo: true });
+    assert.equal(decision.kind, "mock");
+    assert.equal(decision.reason, "offline_demo");
+    assert.equal(decision.note, FALLBACK_NOTE.offline_demo);
+    assert.match(decision.note, /No camera is accessed, photo taken, or image uploaded/);
+  }
+});

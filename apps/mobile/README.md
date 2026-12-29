@@ -178,3 +178,52 @@ external request attempt just because the flow otherwise completes.
 The equivalent locked mobile Node suite passed 231/231 and TypeScript passed.
 This acceptance addition changes no application behavior, frozen contract,
 provider, real-device build, deployment or marketplace behavior.
+
+### Explicit browser mock camera boundary
+
+The offline acceptance observation above was the **pre-fix** result. The
+SDK 51 camera dependency initializes its web QR worker at evaluation time,
+even before a user asks to take a photo. The platform boundary now prevents
+that side effect in explicit web mock mode (`API_BASE` unset), without
+patching installed packages, changing package versions, or disabling native
+capture.
+
+- The shared Capture UI consumes a small camera port and preserves the
+  existing actual shutter, preview, permission handling and torch behavior.
+- The default/native boundary statically re-exports `LiveCameraBoundary`,
+  which statically imports the real `expo-camera` API. Metro therefore
+  retains the real native module graph. The native static guard now tests
+  this explicit path as well as `takePictureAsync` and `enableTorch`.
+- Metro selects `CaptureCameraBoundary.web.tsx` in a web build. Empty API
+  configuration returns a stable explicit demo camera port (no real camera,
+  no permission request, no photo, no image upload) before loading the SDK
+  module. Configured live web loads the same real adapter only when
+  Capture is entered, via a fixed literal Metro-resolvable lazy
+  `import()`, not a runtime dependency name lookup. The mobile-only noEmit
+  TypeScript configuration explicitly enables ESNext module syntax for
+  this dynamic import; Metro/Babel still performs actual bundling. The
+  existing no-require and dynamic-require guards remain intact.
+- Configured live web still uses the SDK's original web implementation;
+  its QR-worker CDN dependency and live camera/privacy behavior remain a
+  **release hold** pending independent review. Toggling the existing
+  simulated network state on a *configured live* web deployment does not
+  change its actual camera implementation. Native real-device camera
+  behavior was not tested here.
+
+Verification on this candidate: locked cached Node 22.23.4 / pnpm 12.16.1
+install (1,001 reused, zero downloaded), offline SDK 51 static web export,
+full mobile tests and TypeScript. Real built app entry-point acceptance
+at 1280×900 and 390×844 in fresh browser contexts and after reload reports
+`offline_camera_boundary: PASS`: zero live-camera chunk requests, zero camera acquisition calls, zero Worker
+constructions, zero blocked outbound requests, zero proxy attempts, zero
+worker/JS page errors, and the same fictional capture/review/export/quota/
+persistence journey passed. The existing non-forwarding loopback proxy and
+nonlocal request block stayed in force; no actual camera or provider
+was contacted. The script now counts camera/worker activity explicitly.
+
+Overall `strict_offline_release` correctly remains **BLOCKED** (exit 1) for
+the independent navigation/shutter semantics, selected-item ARIA state,
+placeholder labels, and demo export cap remount gaps previously observed.
+Those are not altered by this focused fix. This result applies only to the
+fully unconfigured mock build tested above, not a deployed live web/native
+build, real image processing, marketplace upload or billing readiness.
