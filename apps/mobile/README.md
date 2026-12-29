@@ -227,3 +227,53 @@ placeholder labels, and demo export cap remount gaps previously observed.
 Those are not altered by this focused fix. This result applies only to the
 fully unconfigured mock build tested above, not a deployed live web/native
 build, real image processing, marketplace upload or billing readiness.
+
+### Offline demo accessibility and persistent illustrative export cap
+
+The remaining targeted mock-web acceptance gaps above were addressed in a
+separate UI change. Shell navigation and the shutter are labelled buttons with
+keyboard activation; the browser mock shutter visibly says **Capture sample
+item** and continues to use no camera. The two mutually exclusive Export
+pickers now expose radio-group and checked semantics, with descriptive item
+labels. Web uses one tab stop per group, Enter/Space and directional arrow
+selection/focus, including wrap-around/disabled-option handling; native
+Pressable actions are retained. Review's side-by-side panels are labelled
+**placeholders**, both visibly and in accessible image names. Mock mode states
+that they are color swatches, not photographs or generated images. Configured
+live mode also clearly states that these panels do not contain actual photos
+or processed images; real image loading is not implemented by this change.
+
+The free **demo** export counter now lives in the existing local AsyncStorage
+implementation under its own versioned `snaplist.demo.export-count.v1`
+record, separate from the draft array and real usage/billing. Its only fields
+are version and an integer count 0–3. One provider serializes demo
+completion writes; usage is hydrated before free simulation is enabled,
+and a success is shown only after the local write succeeds and its selection
+lease is still current. Missing storage on first run means zero; corrupt,
+unavailable, or failed storage refuses further simulation instead of
+silently replenishing the cap. The same cap survives route re-entry and
+reload within the local demo profile. A local simulated Pro upgrade is
+session-only, does not charge anything or alter the persisted free counter,
+and the paywall explicitly states no payment or subscription is created.
+If navigation invalidates a lease while its local write is already underway,
+the committed demo count may still be consumed but no stale success is shown.
+This local count is not a billing/entitlement calculation, does not enforce
+cross-tab or cross-device concurrency, is not keyed by real identity, and
+is never initialized/read/written by the configured live path. Live usage
+and API requests are unchanged.
+
+Verified with Node 22.23.4 / pnpm 12.16.1 cached locked install, the full
+mobile Node suite, TypeScript, repository-wide pinned Ruff and the offline
+SDK 51 static web export. The actual built-entrypoint acceptance now uses
+positive assertions for shell/shutter/export keyboard actions, explicit
+item and marketplace checked states and arrow focus, accessible/visible
+placeholder wording, no automatic selection of multiple items, exact
+Review-to-second-item CSV, three simulated successes followed by a blocked
+fourth, blocked re-entry and reload, and draft persistence. At 1280×900 and
+390×844, the fully unconfigured mock build reports
+`strict_offline_release: PASS` (exit 0), with no worker/live-camera chunk,
+camera call, outbound request/proxy attempt, JS error or OS/file delivery.
+The same strict loopback network controls were kept and no real photos,
+providers, accounts or payments used. This is a targeted synthetic browser
+gate, not a WCAG audit, real native camera/OS/share test, live web camera
+approval, actual billing, marketplace upload or production release.
