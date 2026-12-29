@@ -164,8 +164,8 @@ external request attempt just because the flow otherwise completes.
   local-dependency architecture rather than weakening the network gate.
 - **Accessibility gaps:** shell navigation and shutter were click targets
   without button roles on web. Existing Export buttons supported keyboard
-  activation, but selected item/marketplace styling was not surfaced as
-  selected/pressed ARIA state. Review image boxes are color swatches but
+  activation, but selected-item styling was not surfaced as
+  selected/pressed ARIA state; marketplace selection ARIA was not independently measured. Review image boxes are color swatches but
   read only "Original"/"Prettified"; explicitly label placeholders in a
   separately reviewed UI correction. These observations are not a full
   accessibility audit or native device certification.
