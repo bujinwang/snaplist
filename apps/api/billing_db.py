@@ -19,7 +19,7 @@ where r.oid = to_regclass('public.stripe_webhook_receipts')
   and to_regclass('public.idempotency_keys') is not null
   and exists (select 1 from pg_attribute
               where attrelid = to_regclass('public.events') and attname = 'item_id')
-  and r.relrowsecurity and a.atttypid = 'text'::regtype
+  and r.relrowsecurity and p.relrowsecurity and a.atttypid = 'text'::regtype
   and not row_security_active(r.oid) and not row_security_active(p.oid)
   and pk.conkey = array[a.attnum] and not pk.condeferrable
   and has_table_privilege(r.oid, 'SELECT') and has_table_privilege(r.oid, 'INSERT')
@@ -39,6 +39,23 @@ where r.oid = to_regclass('public.stripe_webhook_receipts')
               where attrelid = p.oid and attname = 'paywall_variant'
                 and has_column_privilege(attrelid, attnum, 'UPDATE'))
 """
+
+
+# PR79 implements neither a persistent checkout reservation/session binding
+# nor an authoritative subscription ordering ledger. A schema check cannot
+# stand in for those controls. This intentionally has no configuration
+# override; enabling payment creation or plan dispatch requires reviewed code
+# and migrations that establish the missing invariant.
+BILLING_ACTIVATION_READY = False
+BILLING_ACTIVATION_BLOCKED = "Billing is unavailable pending subscription safety review."
+
+
+def schema_ready(repository, *, live: bool) -> bool:
+    """Fail closed on all probe failures without exposing driver diagnostics."""
+    try:
+        return repository.billing_schema_ready(live=live) is True
+    except Exception:
+        return False
 
 
 def migration_body(filename: str) -> str:

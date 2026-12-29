@@ -1,21 +1,18 @@
-"""Create a hosted Stripe Checkout session for the authenticated seller (E8-T1)."""
+"""Validate hosted Checkout prerequisites; creation blocked pending durable binding."""
 
 from __future__ import annotations
 
-from hashlib import sha256
-
-import httpx
 from fastapi import APIRouter, Depends, Request
 from pydantic import HttpUrl, ValidationError
 
 from apps.api import errors, web
 from apps.api.auth import Caller, current_caller
+from apps.api.billing_db import BILLING_ACTIVATION_BLOCKED, schema_ready
 from apps.api.schemas import CheckoutRequest, CheckoutResponse, ErrorResponse, PlanTier
 from apps.api.settings import Settings
-from apps.api.stripe_prices import live_mode, verify_price
+from apps.api.stripe_prices import live_mode
 
 router = APIRouter(prefix="/v1", tags=["billing"])
-STRIPE_SESSIONS_URL = "https://api.stripe.com/v1/checkout/sessions"
 
 
 def _checkout_price(settings: Settings, body: CheckoutRequest) -> str:
@@ -54,8 +51,10 @@ def create_checkout(
     caller: Caller = Depends(current_caller),
 ) -> CheckoutResponse:
     settings = web.settings_of(request)
-    price_id = _checkout_price(settings, body)
+    _checkout_price(settings, body)
     live = live_mode(settings)
+    if not caller.verified and live:
+        raise errors.unavailable("Production billing requires verified seller identity.")
     if live:
         for target in (body.success_url, body.cancel_url):
             try:
@@ -65,50 +64,13 @@ def create_checkout(
             if url.scheme != "https" or url.username or url.password:
                 raise errors.unavailable("Live checkout requires HTTPS return URLs.")
     repository = web.repository_of(request)
-    if not repository.billing_schema_ready(live=live):
+    if not schema_ready(repository, live=live):
         raise errors.unavailable("The billing database is not ready for checkout.")
     if repository.get_plan(caller.user_id) != PlanTier.FREE:
         raise errors.conflict("This seller already has a paid subscription.")
-    user_id = str(caller.user_id)
-    form = {
-        "mode": "subscription",
-        "line_items[0][price]": price_id,
-        "line_items[0][quantity]": "1",
-        "success_url": body.success_url,
-        "cancel_url": body.cancel_url,
-        "client_reference_id": user_id,
-        "metadata[user_id]": user_id,
-        "metadata[plan]": body.plan,
-        "subscription_data[metadata][user_id]": user_id,
-        "subscription_data[metadata][plan]": body.plan,
-    }
-    headers = {}
-    attempt = request.headers.get("Idempotency-Key")
-    if attempt:
-        # Stripe scopes keys to the merchant. Two sellers can supply the same attempt id.
-        headers["Idempotency-Key"] = sha256(f"checkout:{user_id}:{attempt}".encode()).hexdigest()
-    try:
-        with httpx.Client(auth=(settings.stripe_secret, ""), timeout=10.0) as client:
-            verify_price(client, body.plan, price_id, live=live)
-            response = client.post(STRIPE_SESSIONS_URL, data=form, headers=headers)
-            response.raise_for_status()
-            session = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise errors.unavailable("Stripe could not create the checkout session.") from exc
-    if not isinstance(session, dict):
-        raise errors.unavailable("Stripe returned an incomplete checkout session.")
-    session_id = session.get("id")
-    url = session.get("url")
-    if (
-        not isinstance(session_id, str)
-        or not session_id.startswith("cs_")
-        or not isinstance(url, str)
-    ):
-        raise errors.unavailable("Stripe returned an incomplete checkout session.")
-    try:
-        checkout_url = HttpUrl(url)
-    except ValidationError as exc:
-        raise errors.unavailable("Stripe returned an invalid checkout URL.") from exc
-    if checkout_url.scheme != "https":
-        raise errors.unavailable("Stripe returned an invalid checkout URL.")
-    return CheckoutResponse(session_id=session_id, checkout_url=url)
+    # Distinct caller-supplied attempt IDs can create duplicate recurring
+    # subscriptions before any webhook arrives. Do not contact Stripe until
+    # durable reservation, exact session/subscription/account/price binding,
+    # and reviewed ordering/reconciliation are implemented. No runtime flag
+    # bypass and no success-shaped placeholder.
+    raise errors.unavailable(BILLING_ACTIVATION_BLOCKED)

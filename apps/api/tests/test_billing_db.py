@@ -63,3 +63,29 @@ def test_billing_migration_locks_plan_and_preserves_receipts(monkeypatch):
         finally:
             db.execute("revoke update on public.profiles from authenticated")
             db.execute("delete from public.stripe_webhook_receipts where event_id = 'evt_keep'")
+
+
+def test_postgres_probe_failure_is_false_without_driver_diagnostics(monkeypatch):
+    from apps.api.repository import PostgresRepository
+
+    repository = PostgresRepository.__new__(PostgresRepository)
+
+    def failed_query(*args, **kwargs):
+        raise RuntimeError("sensitive connection diagnostics")
+
+    monkeypatch.setattr(repository, "_query", failed_query)
+    assert repository.billing_schema_ready() is False
+
+
+@pytest.mark.skipif(not PG_URL, reason="requires disposable PostgreSQL")
+def test_profile_rls_disabled_never_passes_schema_probe(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setenv("SNAPLIST_DB", PG_URL)
+    with psycopg.connect(PG_URL, autocommit=True) as db:
+        assert billing_db.main([]) == 0
+        db.execute("alter table public.profiles disable row level security")
+        try:
+            assert billing_db.main([]) == 1
+        finally:
+            db.execute("alter table public.profiles enable row level security")
+        assert billing_db.main([]) == 0

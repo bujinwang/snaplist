@@ -2278,7 +2278,13 @@ class PostgresRepository:
     def billing_schema_ready(self, *, live: bool = False) -> bool:
         from apps.api.billing_db import BILLING_SCHEMA_SQL
 
-        return bool(self._query(BILLING_SCHEMA_SQL))
+        # Readiness is a capability check, not a DB exception propagation
+        # surface. _query owns its transaction/rollback. A failed catalog
+        # lookup, broken connection or missing role is not schema-ready.
+        try:
+            return bool(self._query(BILLING_SCHEMA_SQL))
+        except Exception:
+            return False
 
     def claim_stripe_event(self, event_id: str) -> bool:
         return self._execute(

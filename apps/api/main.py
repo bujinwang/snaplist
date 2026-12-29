@@ -11,8 +11,8 @@ Scope of this build (see docs/HANDOFF-engineer.md for the honest list):
 * `POST /v1/account/merge` — real: an anonymous caller (ADR-003) with a verified
   `merge-into` token re-points its rows into that account and records the merge. There is no
   silent path: the target identity must be proven by a token, not declared in a body.
-* `POST /v1/checkout` creates a hosted Stripe subscription session when billing is configured.
-  `POST /v1/webhooks/stripe` verifies signed Stripe events and applies plan changes.
+* `POST /v1/checkout` validates prerequisites but creation is blocked pending subscription safety.
+  `POST /v1/webhooks/stripe` verifies signed Stripe events but does not mutate plans.
 
     make dev            # .venv/bin/python -m uvicorn apps.api.main:app --reload --port 8000
 
@@ -27,6 +27,7 @@ from fastapi import FastAPI, Request
 
 from apps.api import errors
 from apps.api.auth import AUTH_MODE_HEADER, resolve_auth_mode
+from apps.api.billing_db import BILLING_ACTIVATION_READY, schema_ready
 from apps.api.ratelimit import EventRateLimiter
 from apps.api.repository import PostgresRepository, Repository, build_repository
 from apps.api.routers import account as account_router
@@ -41,6 +42,7 @@ from apps.api.routers import webhooks as webhooks_router
 from apps.api.schemas import CONTRACT_VERSION
 from apps.api.settings import Settings, get_settings
 from apps.api.storage import Storage, build_storage
+from apps.api.stripe_prices import live_mode
 
 API_VERSION = "0.2.0"
 
@@ -101,8 +103,9 @@ def create_app(
         """Reports which credentials are missing, which auth mode is active, and which
         repository/storage backends are in use.
 
-        Returns credential names only. A missing credential or billing schema makes
-        `ready` false. The database check inspects schema capabilities, not migration history.
+        Returns credential names only. Missing credentials, invalid billing mode,
+        unavailable schema, or the explicit activation hold makes `ready` false.
+        The schema check inspects capabilities, not migration history.
 
         `repository` and `storage` are separate keys on purpose. The single `storage` key that
         used to live here reported `type(app.state.repository).__name__`, so a process running
@@ -112,10 +115,22 @@ def create_app(
         missing = app.state.settings.missing()
         mode = resolve_auth_mode(app.state.settings)
         storage: Storage = app.state.storage
-        live = app.state.settings.stripe_secret.startswith(("sk_live_", "rk_live_"))
-        billing_schema_ready = app.state.repository.billing_schema_ready(live=live)
+        settings: Settings = app.state.settings
+        # Report schema capability separately from mode and activation.
+        # Invalid/missing billing configuration and probe errors never
+        # make the deployment look ready. No database/credential exception
+        # detail is exposed through this operational response.
+        production = settings.env.lower() in {"prod", "production"}
+        try:
+            live = live_mode(settings)
+            billing_mode_ready = True
+        except errors.ApiError:
+            live = production
+            billing_mode_ready = False
+        billing_schema_ready = schema_ready(app.state.repository, live=live)
         return {
-            "ready": not missing and billing_schema_ready,
+            "ready": not missing and billing_mode_ready and billing_schema_ready
+            and BILLING_ACTIVATION_READY,
             "missing_credentials": missing,
             "auth_mode": mode.value,
             "unverified_identity": mode.value == "local_dev",
@@ -125,6 +140,8 @@ def create_app(
             "migrations_applied": isinstance(app.state.repository, PostgresRepository)
             and billing_schema_ready,
             "billing_schema_ready": billing_schema_ready,
+            "billing_mode_ready": billing_mode_ready,
+            "billing_activation_ready": BILLING_ACTIVATION_READY,
         }
 
     app.include_router(items_router.router)

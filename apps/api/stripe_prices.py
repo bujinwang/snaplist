@@ -12,13 +12,20 @@ MONTHLY_CENTS = {"starter": 1900, "pro": 4900}
 
 
 def live_mode(settings: Settings) -> bool:
-    if settings.stripe_secret.startswith(("sk_test_", "rk_test_")):
-        return False
-    if settings.env.strip().lower() not in {"prod", "production"}:
-        raise errors.unavailable("Checkout requires a Stripe test key outside production.")
-    if not settings.stripe_secret.startswith(("sk_live_", "rk_live_")):
-        raise errors.unavailable("Checkout requires a Stripe secret or restricted key.")
-    return True
+    # An omitted ENV defaults to local for offline development, not as
+    # evidence of a deliberately isolated Stripe deployment.
+    environment = settings.env.lower()
+    if "env" not in settings.model_fields_set:
+        raise errors.unavailable("Billing requires an explicit deployment environment.")
+    if environment in {"prod", "production"}:
+        if not re.fullmatch(r"(?:sk|rk)_live_[A-Za-z0-9_]+", settings.stripe_secret):
+            raise errors.unavailable("Production billing requires a Stripe live server key.")
+        return True
+    if environment not in {"local", "test", "development", "staging"}:
+        raise errors.unavailable("Billing deployment environment is not recognized.")
+    if not re.fullmatch(r"(?:sk|rk)_test_[A-Za-z0-9_]+", settings.stripe_secret):
+        raise errors.unavailable("Nonproduction billing requires a Stripe test server key.")
+    return False
 
 
 def verify_price(client: httpx.Client, plan: str, price_id: str, *, live: bool) -> None:

@@ -1,10 +1,4 @@
-"""E8-T2 Stripe webhook receiver — signature verification, idempotency, and plan updates.
-
-Every test signs its own events with HMAC-SHA256 using a **known, local test secret** (the exact
-Stripe `t=<ts>,v1=<sig>` scheme). No live Stripe account, key, or network call is ever used: the
-verifier in `apps/api/routers/webhooks.py` is pure local crypto, so these tests exercise the real
-code path honestly.
-"""
+"""Verify real local HMAC but hold every billing state mutation/receipt."""
 
 from __future__ import annotations
 
@@ -17,8 +11,10 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from apps.api import billing_db
 from apps.api.main import create_app
-from apps.api.repository import PostgresRepository, SqliteRepository
+from apps.api.repository import SqliteRepository
+from apps.api.schemas import PlanTier
 from apps.api.settings import Settings
 
 TEST_SECRET = "whsec_test_known_secret"
@@ -28,7 +24,6 @@ USER_HEADERS = {"x-snaplist-user-id": str(USER)}
 
 @pytest.fixture
 def webhook_client() -> TestClient:
-    """An app whose webhook secret is configured — the dangerous configuration to defend."""
     settings = Settings(env="local", supabase_jwt_secret="", stripe_webhook_secret=TEST_SECRET)
     repository = SqliteRepository(":memory:")
     app = create_app(repository=repository, settings=settings)
@@ -41,7 +36,6 @@ def webhook_client() -> TestClient:
 
 @pytest.fixture
 def no_secret_client() -> TestClient:
-    """Default settings: no Stripe secret, so the webhook must refuse with 503."""
     settings = Settings(env="local", supabase_jwt_secret="")
     repository = SqliteRepository(":memory:")
     app = create_app(repository=repository, settings=settings)
@@ -53,218 +47,145 @@ def no_secret_client() -> TestClient:
 
 
 def _sign(payload: bytes, *, timestamp: int | None = None) -> str:
-    """Produce a `Stripe-Signature` header for `payload` using the known test secret."""
     stamp = timestamp if timestamp is not None else int(time.time())
-    signed = f"{stamp}.".encode("ascii") + payload
-    digest = hmac.new(TEST_SECRET.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    digest = hmac.new(
+        TEST_SECRET.encode(), f"{stamp}.".encode() + payload, hashlib.sha256
+    ).hexdigest()
     return f"t={stamp},v1={digest}"
 
 
-def _checkout_completed(*, user_id: UUID, plan: str, event_id: str | None = None) -> bytes:
-    event = {
+def _event(event_type="checkout.session.completed", *, plan="pro", event_id=None, fields=None):
+    return {
         "id": event_id or f"evt_{uuid4().hex}",
-        "type": "checkout.session.completed",
-        "data": {
-            "object": {
-                "id": "cs_test",
-                "payment_status": "paid",
-                "mode": "subscription",
-                "client_reference_id": str(user_id),
-                "metadata": {"user_id": str(user_id), "plan": plan},
-            }
-        },
+        "type": event_type,
+        "livemode": False,
+        "data": {"object": {
+            "id": "cs_test_fixture",
+            "payment_status": "paid",
+            "mode": "subscription",
+            "client_reference_id": str(USER),
+            "metadata": {"user_id": str(USER), "plan": plan},
+            **(fields or {}),
+        }},
     }
-    return json.dumps(event).encode("utf-8")
 
 
-def _subscription_deleted(*, user_id: UUID, event_id: str | None = None) -> bytes:
-    event = {
-        "id": event_id or f"evt_{uuid4().hex}",
-        "type": "customer.subscription.deleted",
-        "data": {"object": {"id": "sub_test", "metadata": {"user_id": str(user_id)}}},
-    }
-    return json.dumps(event).encode("utf-8")
+def _deliver(client, event):
+    payload = json.dumps(event).encode()
+    return client.post("/v1/webhooks/stripe", content=payload,
+                       headers={"Stripe-Signature": _sign(payload)})
 
 
-def test_missing_secret_returns_503_and_names_credential(no_secret_client: TestClient) -> None:
+def test_missing_secret_returns_503_and_names_credential(no_secret_client: TestClient):
     response = no_secret_client.post("/v1/webhooks/stripe", content=b"{}")
-    assert response.status_code == 503, response.text
+    assert response.status_code == 503
     assert response.json()["error"]["details"]["missing_credential"] == "stripe_webhook_secret"
 
 
-def test_signed_sandbox_event_cannot_change_live_plan_or_consume_receipt(
-    client, settings, repository
+@pytest.mark.parametrize("key,mode,status", [
+    ("", False, 503),
+    ("sk_test_example", False, 503),
+    ("rk_test_example", False, 503),
+    ("sk_live_example", False, 400),
+    ("sk_live_example", True, 503),
+])
+def test_signed_sandbox_or_live_event_cannot_change_production_plan_or_consume_receipt(
+    client, settings, repository, key, mode, status,
 ):
     settings.env = "production"
     settings.stripe_webhook_secret = TEST_SECRET
-    event = json.loads(_checkout_completed(user_id=USER, plan="pro"))
-    live_status = 200 if isinstance(repository, PostgresRepository) else 503
-    for key, mode, status in [
-        ("", False, 503),
-        ("sk_live_example", False, 400),
-        ("sk_live_example", True, live_status),
-    ]:
-        settings.stripe_secret = key
-        payload = json.dumps({**event, "livemode": mode}).encode()
-        response = client.post(
-            "/v1/webhooks/stripe", content=payload, headers={"Stripe-Signature": _sign(payload)}
+    settings.stripe_secret = key
+    event = {**_event(), "livemode": mode}
+    response = _deliver(client, event)
+    assert response.status_code == status
+    assert repository.get_plan(USER) == PlanTier.FREE
+    assert repository.claim_stripe_event(event["id"]) is True
+
+
+@pytest.mark.parametrize("event_type,fields", [
+    ("checkout.session.completed", {"payment_status": "paid"}),
+    ("checkout.session.completed", {"payment_status": "unpaid"}),
+    ("checkout.session.completed", {"mode": "payment"}),
+    ("checkout.session.async_payment_succeeded", {}),
+    ("checkout.session.expired", {}),
+    ("customer.subscription.updated", {"status": "active"}),
+    ("customer.subscription.updated", {"status": "incomplete"}),
+    ("customer.subscription.deleted", {}),
+    ("invoice.paid", {"parent": {"subscription_details": {"metadata": {
+        "user_id": str(USER), "plan": "pro",
+    }}}}),
+    ("invoice.paid", {"subscription_details": {"metadata": {"user_id": str(USER), "plan": "pro"}}}),
+])
+def test_signed_event_is_not_a_binding_or_receipt(event_type, fields, webhook_client):
+    event = _event(event_type, fields=fields)
+    for _ in range(2):
+        response = _deliver(webhook_client, event)
+        assert response.status_code == 503
+        assert response.json()["error"]["message"] == billing_db.BILLING_ACTIVATION_BLOCKED
+    repository = webhook_client.app.state.repository
+    assert webhook_client.get("/v1/usage", headers=USER_HEADERS).json()["plan"] == "free"
+    assert repository.claim_stripe_event(event["id"]) is True
+
+
+def test_bad_or_stale_signature_is_400_and_grants_nothing(webhook_client):
+    payload = json.dumps(_event()).encode()
+    for signature in (None, "t=1,v1=deadbeef", _sign(payload, timestamp=int(time.time()) - 301)):
+        response = webhook_client.post(
+            "/v1/webhooks/stripe", content=payload,
+            headers={"Stripe-Signature": signature} if signature else {},
         )
-        assert response.status_code == status
-    if live_status == 200:
-        assert response.json() == {"received": True, "plan": "pro"}
-    else:
-        assert repository.get_plan(USER).value == "free"
-
-
-def test_signed_checkout_grants_plan_and_updates_quota(webhook_client: TestClient) -> None:
-    payload = _checkout_completed(user_id=USER, plan="pro")
-    response = webhook_client.post(
-        "/v1/webhooks/stripe",
-        content=payload,
-        headers={"stripe-signature": _sign(payload)},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["plan"] == "pro"
-    # The grant is readable through the quota surface: the plan drives the ceiling.
-    usage = webhook_client.get("/v1/usage", headers=USER_HEADERS).json()
-    assert usage["plan"] == "pro"
-
-
-def test_idempotent_replay_is_a_noop(webhook_client: TestClient) -> None:
-    payload = _checkout_completed(user_id=USER, plan="pro")
-    first = webhook_client.post(
-        "/v1/webhooks/stripe", content=payload, headers={"stripe-signature": _sign(payload)}
-    )
-    assert first.status_code == 200
-    assert first.json().get("replayed") is None
-    second = webhook_client.post(
-        "/v1/webhooks/stripe", content=payload, headers={"stripe-signature": _sign(payload)}
-    )
-    assert second.status_code == 200
-    assert second.json().get("replayed") is True
-
-
-def test_bad_signature_is_400_and_grants_nothing(webhook_client: TestClient) -> None:
-    payload = _checkout_completed(user_id=USER, plan="pro")
-    response = webhook_client.post(
-        "/v1/webhooks/stripe",
-        content=payload,
-        headers={"stripe-signature": "t=1,v1=deadbeef"},
-    )
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["code"] == "invalid_request"
-    usage = webhook_client.get("/v1/usage", headers=USER_HEADERS).json()
-    assert usage["plan"] == "free"
-
-
-def test_subscription_deleted_downgrades_to_free(webhook_client: TestClient) -> None:
-    grant = _checkout_completed(user_id=USER, plan="pro", event_id="evt_grant")
-    webhook_client.post(
-        "/v1/webhooks/stripe", content=grant, headers={"stripe-signature": _sign(grant)}
-    )
-    assert webhook_client.get("/v1/usage", headers=USER_HEADERS).json()["plan"] == "pro"
-
-    cancel = _subscription_deleted(user_id=USER, event_id="evt_cancel")
-    response = webhook_client.post(
-        "/v1/webhooks/stripe", content=cancel, headers={"stripe-signature": _sign(cancel)}
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["plan"] == "free"
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_request"
     assert webhook_client.get("/v1/usage", headers=USER_HEADERS).json()["plan"] == "free"
 
 
-@pytest.mark.parametrize(
-    ("event_type", "fields", "expected_plan"),
-    [
-        ("checkout.session.expired", {"mode": "subscription", "payment_status": "unpaid"}, "free"),
-        (
-            "checkout.session.completed",
-            {"mode": "subscription", "payment_status": "unpaid"},
-            "free",
-        ),
-        ("checkout.session.completed", {"mode": "payment", "payment_status": "paid"}, "free"),
-        ("customer.subscription.updated", {"status": "incomplete"}, "free"),
-        ("customer.subscription.updated", {"status": "active"}, "starter"),
-        (
-            "checkout.session.async_payment_succeeded",
-            {"mode": "subscription", "payment_status": "paid"},
-            "starter",
-        ),
-    ],
-)
-def test_only_payable_subscription_events_grant_access(
-    webhook_client, event_type, fields, expected_plan
-):
-    obj = {"metadata": {"user_id": str(USER), "plan": "starter"}, **fields}
-    payload = json.dumps({"id": "evt_test", "type": event_type, "data": {"object": obj}}).encode()
-    response = webhook_client.post(
-        "/v1/webhooks/stripe", content=payload, headers={"stripe-signature": _sign(payload)}
-    )
-    assert response.status_code == 200
-    assert webhook_client.get("/v1/usage", headers=USER_HEADERS).json()["plan"] == expected_plan
+def test_livemode_must_be_explicit_even_in_local_offline_fixture(webhook_client):
+    event = _event()
+    del event["livemode"]
+    assert _deliver(webhook_client, event).status_code == 503
+    assert _deliver(webhook_client, {**event, "livemode": True}).status_code == 503
+    assert webhook_client.app.state.repository.claim_stripe_event(event["id"]) is True
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_paid_invoice_reads_subscription_metadata(webhook_client, legacy):
-    details = {"subscription_details": {"metadata": {"user_id": str(USER), "plan": "pro"}}}
-    obj = details if legacy else {"parent": {"type": "subscription_details", **details}}
-    payload = json.dumps(
-        {"id": "evt_invoice", "type": "invoice.paid", "data": {"object": obj}}
-    ).encode()
-    response = webhook_client.post(
-        "/v1/webhooks/stripe", content=payload, headers={"stripe-signature": _sign(payload)}
-    )
-    assert response.status_code == 200
-    assert webhook_client.get("/v1/usage", headers=USER_HEADERS).json()["plan"] == "pro"
+def test_existing_paid_plan_is_not_downgraded_by_unbound_old_subscription(webhook_client):
+    repository = webhook_client.app.state.repository
+    repository.set_plan(USER, PlanTier.PRO)
+    event = _event("customer.subscription.deleted", event_id="evt_stale_cancellation")
+    assert _deliver(webhook_client, event).status_code == 503
+    assert repository.get_plan(USER) == PlanTier.PRO
+    assert repository.claim_stripe_event(event["id"]) is True
 
 
-def test_redelivered_payment_after_restart_keeps_cancelled_plan(tmp_path):
+def test_reopening_database_does_not_consume_unbound_event_or_change_plan(tmp_path):
     path = str(tmp_path / "restart.db")
     settings = Settings(env="local", supabase_jwt_secret="", stripe_webhook_secret=TEST_SECRET)
-    grant = _checkout_completed(user_id=USER, plan="pro")
-    cancel = _subscription_deleted(user_id=USER)
-
-    def deliver(client, payload):
-        return client.post(
-            "/v1/webhooks/stripe", content=payload, headers={"stripe-signature": _sign(payload)}
-        )
-
-    repository = SqliteRepository(path)
-    try:
-        with TestClient(create_app(repository=repository, settings=settings)) as client:
-            assert deliver(client, grant).json()["plan"] == "pro"
-            assert deliver(client, cancel).json()["plan"] == "free"
-    finally:
-        repository.close()
-
+    event = _event(event_id="evt_unbound")
+    for _ in range(2):
+        repository = SqliteRepository(path)
+        try:
+            with TestClient(create_app(repository=repository, settings=settings)) as client:
+                assert _deliver(client, event).status_code == 503
+                assert repository.get_plan(USER) == PlanTier.FREE
+        finally:
+            repository.close()
     reopened = SqliteRepository(path)
     try:
-        with TestClient(create_app(repository=reopened, settings=settings)) as client:
-            assert deliver(client, grant).json()["replayed"] is True
-            assert client.get("/v1/usage", headers=USER_HEADERS).json()["plan"] == "free"
+        assert reopened.claim_stripe_event(event["id"]) is True
     finally:
         reopened.close()
 
 
-def test_webhook_failure_rolls_back_receipt_and_plan(repository, settings, monkeypatch):
+def test_webhook_db_probe_exception_fails_closed(repository, settings, monkeypatch):
     settings.stripe_webhook_secret = TEST_SECRET
-    payload = _checkout_completed(user_id=USER, plan="pro")
-    headers = {"stripe-signature": _sign(payload)}
+    event = _event()
 
-    def fail_variant(user_id):
-        raise RuntimeError("simulated database failure")
+    def fail(*args, **kwargs):
+        raise RuntimeError("sensitive database connection details")
 
-    with TestClient(
-        create_app(repository=repository, settings=settings), raise_server_exceptions=False
-    ) as client:
-        with monkeypatch.context() as patch:
-            patch.setattr(repository, "assign_paywall_variant", fail_variant)
-            assert (
-                client.post("/v1/webhooks/stripe", content=payload, headers=headers).status_code
-                == 503
-            )
-        assert client.get("/v1/usage", headers=USER_HEADERS).json()["plan"] == "free"
-        retried = client.post("/v1/webhooks/stripe", content=payload, headers=headers)
-        assert retried.json() == {"received": True, "plan": "pro"}
-        replayed = client.post("/v1/webhooks/stripe", content=payload, headers=headers)
-        assert replayed.json() == {"received": True, "replayed": True}
+    with TestClient(create_app(repository=repository, settings=settings)) as client:
+        monkeypatch.setattr(repository, "billing_schema_ready", fail)
+        response = _deliver(client, event)
+        assert response.status_code == 503
+        assert "sensitive" not in response.text
+        assert repository.get_plan(USER) == PlanTier.FREE
+        assert repository.claim_stripe_event(event["id"]) is True
