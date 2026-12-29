@@ -96,3 +96,85 @@ logical-row guards without a live export. Pure tests plus
 screen-wiring checks do not exercise React Native on a device or real OS
 share/clipboard behavior. No live backend, real photos, external services or
 marketplace publication used.
+
+### Built Expo web mock acceptance (offline, synthetic only)
+
+A browser acceptance check now exercises the actual bundled mobile entry point
+rather than just the pure helper and static screen tests. Use the existing
+cached toolchain (Node 22.23.4 / pnpm 12.16.1; no dependency changes). Confirm
+that `apps/mobile/app.json` has empty API, Supabase and checkout configuration.
+Do not point this check at a live build.
+
+From the repository root:
+
+```sh
+pnpm --filter mobile... install --offline --frozen-lockfile --ignore-scripts
+cd apps/mobile
+OUT=$(mktemp -d)
+NODE_PATH="$PWD/../../node_modules/.pnpm/node_modules" \
+  EXPO_OFFLINE=1 EXPO_NO_TELEMETRY=1 EXPO_NO_DOTENV=1 CI=1 \
+  node node_modules/expo/bin/cli export --platform web --output-dir "$OUT" --max-workers 2
+# Requires Python Playwright and an already installed compatible Chromium.
+# An explicit local executable is useful if the installed Playwright expects
+# a different bundled browser revision; do not download a browser for this run.
+python test/offline-ui-acceptance.py --dist "$OUT" \
+  --chromium-executable /path/to/already-installed/chromium
+```
+
+The initial locked install used 1,001 cached packages, zero downloads, and
+no lifecycle scripts. pnpm 12's isolated install left `expo-asset` in the
+virtual hoisted store, not directly resolvable from Expo's Metro config.
+The temporary `NODE_PATH` above resolved that already locked/cached dependency
+and allowed the static SDK 51 web export, without changing tracked dependencies
+or Metro config. Nothing was deployed.
+
+The script binds a static file server and a non-forwarding denying browser
+proxy to ephemeral **127.0.0.1** ports only. A separate browser request gate
+blocks every non-local app origin, service workers are disabled, browser
+background networking/DNS is restricted and the browser profile is fresh.
+No real camera acquisition or clipboard/share write can occur: the test
+substitutes denying browser APIs, and fails if the simulated export invokes
+them or triggers a download. No real photo, account, billing, model, API or
+marketplace is used. An optional `--screenshots-dir` records fictional UI
+screenshots privately outside the app source. The strict acceptance result
+exits nonzero when remaining release gaps are observed; it does not hide an
+external request attempt just because the flow otherwise completes.
+
+**Observed on b49bec6984ffd62e114db88a7c25f0ee95942e09:**
+
+- Built web presentation journey **passed** in fresh desktop (1280×900)
+  and phone-sized (390×844) Chromium contexts. Three successful built-in
+  fictional captures (allowing simulated failures), a fourth locally saved
+  but quota-blocked capture, disabled Export until an explicit choice among
+  multiple items, Review's second item routing to matching CSV title/category/
+  condition, actual keyboard-triggered simulated export, no file/clipboard/
+  share/download, and the mock export cap wall were observed. Draft IDs and
+  the blocked item remained after a browser reload. No horizontal page
+  overflow was observed at the checked Export view. Browser storage was read
+  only to verify the app's own fresh synthetic drafts; no fixture state was
+  inserted directly.
+- **Strict offline release blocked:** the pinned Expo Camera SDK 51 web
+  QR scanner module initializes a worker at import time and attempts to load
+  `https://cdn.jsdelivr.net/npm/jsqr@1.2.0/dist/jsQR.min.js`, even with a demo
+  camera and no barcode request. Both initial/reload attempts per viewport
+  (four total) were intercepted and aborted; the worker emitted a corresponding
+  `importScripts` error. Non-forwarding proxy saw no external connections;
+  no other app outbound or uncaught page errors were observed. Do not make a
+  blanket offline-ready claim; separately review a camera/module or approved
+  local-dependency architecture rather than weakening the network gate.
+- **Accessibility gaps:** shell navigation and shutter were click targets
+  without button roles on web. Existing Export buttons supported keyboard
+  activation, but selected item/marketplace styling was not surfaced as
+  selected/pressed ARIA state. Review image boxes are color swatches but
+  read only "Original"/"Prettified"; explicitly label placeholders in a
+  separately reviewed UI correction. These observations are not a full
+  accessibility audit or native device certification.
+- **Mock accounting gap:** the illustrated export cap was enforced within
+  an Export screen visit but reset after navigating away and re-entering
+  without reload. It is not a production entitlement or billing validation.
+  No subscription was attempted. Actual usage, charge-once behavior and
+  entitlement enforcement remain separate backend integration requirements.
+
+The equivalent locked mobile Node suite passed 231/231 and TypeScript passed.
+This acceptance addition changes no application behavior, frozen contract,
+provider, real-device build, deployment or marketplace behavior.
