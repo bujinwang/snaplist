@@ -6,6 +6,7 @@ install, provider, device camera, actual account, clipboard or marketplace.
 Default exit 1 if the UI attempts outbound traffic or known offline/a11y
 gaps remain, even if the mock presentation journey itself succeeds.
 """
+
 import argparse
 import csv
 import io
@@ -16,6 +17,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
+
 from playwright.sync_api import sync_playwright
 
 
@@ -26,6 +28,7 @@ class QuietFiles(SimpleHTTPRequestHandler):
 
 class DenyProxy(SimpleHTTPRequestHandler):
     """Network destination for every non-loopback browser request; never forwards."""
+
     def reject(self):
         self.server.attempts.append((self.command, self.path))
         self.send_error(403, "Offline acceptance: no outbound access")
@@ -50,7 +53,10 @@ TEST_INIT = """
 window.__offlineQA = { cameraCalls: 0, workerCalls: 0, clipboardCalls: 0, shareCalls: 0 };
 if (window.Worker) {
   window.Worker = new Proxy(window.Worker, {
-    construct(target, args) { window.__offlineQA.workerCalls++; return Reflect.construct(target, args); }
+    construct(target, args) {
+      window.__offlineQA.workerCalls++;
+      return Reflect.construct(target, args);
+    }
   });
 }
 if (navigator.mediaDevices) {
@@ -77,8 +83,12 @@ Object.defineProperty(navigator, "share", {
 
 
 def check(browser, base, width, height, screenshot_dir):
-    context = browser.new_context(viewport={"width": width, "height": height},
-                                  accept_downloads=False, permissions=[], service_workers="block")
+    context = browser.new_context(
+        viewport={"width": width, "height": height},
+        accept_downloads=False,
+        permissions=[],
+        service_workers="block",
+    )
     context.add_init_script(TEST_INIT)
     outbound, page_errors, downloads, local_requests = [], [], [], []
 
@@ -100,7 +110,9 @@ def check(browser, base, width, height, screenshot_dir):
         return page.evaluate("JSON.parse(localStorage.getItem('snaplist.drafts.v1') || '[]')")
 
     def ready(items):
-        return [item for item in items if item["status"] == "done" and not item.get("blocked_by_quota")]
+        return [
+            item for item in items if item["status"] == "done" and not item.get("blocked_by_quota")
+        ]
 
     def click_tab(text):
         page.get_by_text(text, exact=True).first.click()
@@ -109,19 +121,22 @@ def check(browser, base, width, height, screenshot_dir):
         previous = len(drafts())
         # First exact Capture is shell navigation, last is the shutter.
         page.get_by_text("Capture", exact=True).last.click()
-        page.wait_for_function("""previous => {
+        page.wait_for_function(
+            """previous => {
           const items = JSON.parse(localStorage.getItem('snaplist.drafts.v1') || '[]');
           const top = items[0];
           return items.length === previous + 1 && top &&
             (top.blocked_by_quota || top.status === 'failed' ||
              (top.status === 'done' && top.attributes));
-        }""", arg=previous)
+        }""",
+            arg=previous,
+        )
 
     def preview_row():
         raw = page.get_by_text("Title,Description,", exact=False).inner_text()
         rows = list(csv.reader(io.StringIO(raw)))
         assert len(rows) == 2, rows
-        return dict(zip(rows[0], rows[1]))
+        return dict(zip(rows[0], rows[1], strict=True))
 
     try:
         page.goto(base + "/")
@@ -129,8 +144,12 @@ def check(browser, base, width, height, screenshot_dir):
         page.get_by_text("Web mock mode: Capture adds a sample item only.", exact=False).wait_for()
         assert drafts() == [], "Profile must be fresh and synthetic"
         capture_controls = page.get_by_text("Capture", exact=True)
-        nav_semantic = capture_controls.first.get_attribute("role") == "button" or capture_controls.first.evaluate("e => e.tagName === 'BUTTON'")
-        shutter_semantic = capture_controls.last.get_attribute("role") == "button" or capture_controls.last.evaluate("e => e.tagName === 'BUTTON'")
+        nav_semantic = capture_controls.first.get_attribute(
+            "role"
+        ) == "button" or capture_controls.first.evaluate("e => e.tagName === 'BUTTON'")
+        shutter_semantic = capture_controls.last.get_attribute(
+            "role"
+        ) == "button" or capture_controls.last.evaluate("e => e.tagName === 'BUTTON'")
         # Capture uses actual built-in mock flow. Failed simulations are allowed:
         # they are deterministic per randomly generated local item ID, so a
         # bounded retry captures new fictional items, not a real photo.
@@ -169,7 +188,9 @@ def check(browser, base, width, height, screenshot_dir):
         review_buttons.nth(1).click()  # genuine UI navigation, not state injection
         page.get_by_text("CSV preview", exact=True).wait_for()
         row = preview_row()
-        expected_title = "{} {}".format(target["attributes"]["colors"][0], target["attributes"]["category"])
+        expected_title = "{} {}".format(
+            target["attributes"]["colors"][0], target["attributes"]["category"]
+        )
         assert row["Title"] == expected_title
         assert row["Category"] == target["attributes"]["category"]
         assert row["Condition"] == target["attributes"]["condition"]
@@ -186,8 +207,12 @@ def check(browser, base, width, height, screenshot_dir):
         if screenshot_dir:
             page.screenshot(path=str(screenshot_dir / f"mock-export-{width}.png"))
         assert not downloads
-        assert page.evaluate("window.__offlineQA.clipboardCalls === 0 && window.__offlineQA.shareCalls === 0")
-        no_horizontal_overflow = page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        assert page.evaluate(
+            "window.__offlineQA.clipboardCalls === 0 && window.__offlineQA.shareCalls === 0"
+        )
+        no_horizontal_overflow = page.evaluate(
+            "document.documentElement.scrollWidth === innerWidth"
+        )
 
         # Existing mock export cap is per screen mount; verify the wall and
         # separately record that navigating away resets the illustrative cap.
@@ -204,14 +229,22 @@ def check(browser, base, width, height, screenshot_dir):
         click_tab("Export")
         page.get_by_role("button", name="Select item 2").click()
         page.get_by_role("button", name="Simulate CSV export").click()
-        page.wait_for_function("""() => document.body.innerText.includes('Demo complete. Simulate again') ||
-          document.body.innerText.includes("You've reached your export limit")""")
-        quota_resets_on_remount = page.get_by_role("button", name="Demo complete. Simulate again").count() > 0
-        assert page.evaluate("window.__offlineQA.clipboardCalls === 0 && window.__offlineQA.shareCalls === 0")
+        page.wait_for_function("""
+          () => document.body.innerText.includes('Demo complete. Simulate again') ||
+            document.body.innerText.includes("You've reached your export limit")
+        """)
+        quota_resets_on_remount = (
+            page.get_by_role("button", name="Demo complete. Simulate again").count() > 0
+        )
+        assert page.evaluate(
+            "window.__offlineQA.clipboardCalls === 0 && window.__offlineQA.shareCalls === 0"
+        )
         assert not downloads
         click_tab("Drafts")
         before = drafts()
-        first_camera_activity = page.evaluate("({camera: window.__offlineQA.cameraCalls, worker: window.__offlineQA.workerCalls})")
+        first_camera_activity = page.evaluate(
+            "({camera: window.__offlineQA.cameraCalls, worker: window.__offlineQA.workerCalls})"
+        )
         page.reload()
         page.get_by_text("mock · anon · Free", exact=True).wait_for()
         click_tab("Drafts")
@@ -219,36 +252,77 @@ def check(browser, base, width, height, screenshot_dir):
         assert {i["item_id"] for i in drafts()} == {i["item_id"] for i in before}
         assert len(ready(drafts())) == 3
 
-        second_camera_activity = page.evaluate("({camera: window.__offlineQA.cameraCalls, worker: window.__offlineQA.workerCalls})")
-        camera_activity = {key: first_camera_activity[key] + second_camera_activity[key] for key in ("camera", "worker")}
-        known_errors = [error for error in page_errors if "jsQR.min.js" in error and "importScripts" in error]
+        second_camera_activity = page.evaluate(
+            "({camera: window.__offlineQA.cameraCalls, worker: window.__offlineQA.workerCalls})"
+        )
+        camera_activity = {
+            key: first_camera_activity[key] + second_camera_activity[key]
+            for key in ("camera", "worker")
+        }
+        known_errors = [
+            error for error in page_errors if "jsQR.min.js" in error and "importScripts" in error
+        ]
         unexpected_errors = [error for error in page_errors if error not in known_errors]
         assert not unexpected_errors, unexpected_errors
         gaps = []
         if known_errors:
-            gaps.append("Expo Camera web QR worker attempts an external CDN load in mock mode; blocked.")
+            gaps.append(
+                "Expo Camera web QR worker attempts an external CDN load in mock mode; blocked."
+            )
         camera_chunk_requests = [path for path in local_requests if "LiveCameraBoundary-" in path]
         if any(camera_activity.values()) or camera_chunk_requests:
-            gaps.append("Explicit web mock mode loaded the live camera chunk, evaluated a worker or requested camera access.")
+            gaps.append(
+                "Explicit web mock mode loaded the live camera chunk, evaluated a worker "
+                "or requested camera access."
+            )
         if not nav_semantic or not shutter_semantic:
-            gaps.append("Capture and shell navigation have no button role in the web accessibility tree.")
+            gaps.append(
+                "Capture and shell navigation have no button role in the web accessibility tree."
+            )
         if aria_selected != "true" and aria_pressed != "true":
-            gaps.append("Selected export item has visual selection but no aria-selected/aria-pressed state.")
+            gaps.append(
+                "Selected export item has visual selection but no aria-selected/aria-pressed state."
+            )
         if placeholder_label == 0:
-            gaps.append("Review's Original/Prettified color swatches lack an explicit placeholder label.")
+            gaps.append(
+                "Review's Original/Prettified color swatches lack an explicit placeholder label."
+            )
         if not no_horizontal_overflow:
             gaps.append("Page has horizontal overflow at this viewport.")
         if quota_resets_on_remount:
-            gaps.append("Illustrative export quota resets on route remount; not actual billing/usage validation.")
-        return {"viewport": width, "mock_journey": "PASS", "draft_persistence": "PASS",
-                "gaps": gaps, "app_outbound_blocked": outbound,
-                "blocked_worker_errors": len(known_errors), "camera_activity": camera_activity,
-                "live_camera_chunk_requests": camera_chunk_requests,
-                "offline_camera_boundary": "PASS" if not (outbound or page_errors or any(camera_activity.values()) or camera_chunk_requests) else "BLOCKED",
-                "download_or_os_delivery": False}
+            gaps.append(
+                "Illustrative export quota resets on route remount; "
+                "not actual billing/usage validation."
+            )
+        return {
+            "viewport": width,
+            "mock_journey": "PASS",
+            "draft_persistence": "PASS",
+            "gaps": gaps,
+            "app_outbound_blocked": outbound,
+            "blocked_worker_errors": len(known_errors),
+            "camera_activity": camera_activity,
+            "live_camera_chunk_requests": camera_chunk_requests,
+            "offline_camera_boundary": "PASS"
+            if not (
+                outbound or page_errors or any(camera_activity.values()) or camera_chunk_requests
+            )
+            else "BLOCKED",
+            "download_or_os_delivery": False,
+        }
     except Exception:
-        print(json.dumps({"viewport": width, "body": page.locator("body").inner_text()[:2000],
-                          "errors": page_errors, "blocked": outbound}, indent=2), flush=True)
+        print(
+            json.dumps(
+                {
+                    "viewport": width,
+                    "body": page.locator("body").inner_text()[:2000],
+                    "errors": page_errors,
+                    "blocked": outbound,
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
         raise
     finally:
         context.close()
@@ -257,8 +331,12 @@ def check(browser, base, width, height, screenshot_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", required=True, type=Path, help="Local Expo web export directory")
-    parser.add_argument("--chromium-executable", default=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"))
-    parser.add_argument("--screenshots-dir", type=Path, help="Optional private local screenshot destination")
+    parser.add_argument(
+        "--chromium-executable", default=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+    )
+    parser.add_argument(
+        "--screenshots-dir", type=Path, help="Optional private local screenshot destination"
+    )
     args = parser.parse_args()
     if not (args.dist / "index.html").is_file():
         raise SystemExit("Build the local offline Expo web export first.")
@@ -274,19 +352,36 @@ def main():
     base = f"http://127.0.0.1:{files.server_port}"
     try:
         with sync_playwright() as pw:
-            browsers = {"executable_path": args.chromium_executable} if args.chromium_executable else {}
-            browser = pw.chromium.launch(headless=True, **browsers,
+            browsers = (
+                {"executable_path": args.chromium_executable} if args.chromium_executable else {}
+            )
+            browser = pw.chromium.launch(
+                headless=True,
+                **browsers,
                 proxy={"server": f"http://127.0.0.1:{proxy.server_port}", "bypass": "127.0.0.1"},
-                args=["--disable-background-networking",
-                      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
+                args=[
+                    "--disable-background-networking",
+                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                ],
+            )
             try:
-                results = [check(browser, base, width, height, args.screenshots_dir)
-                           for width, height in [(1280, 900), (390, 844)]]
+                results = [
+                    check(browser, base, width, height, args.screenshots_dir)
+                    for width, height in [(1280, 900), (390, 844)]
+                ]
             finally:
                 browser.close()
-        report = {"results": results, "external_proxy_attempts_blocked": proxy.attempts,
-                  "offline_camera_boundary": "PASS" if not proxy.attempts and all(row["offline_camera_boundary"] == "PASS" for row in results) else "BLOCKED",
-                  "strict_offline_release": "BLOCKED" if proxy.attempts or any(row["gaps"] or row["app_outbound_blocked"] for row in results) else "PASS"}
+        report = {
+            "results": results,
+            "external_proxy_attempts_blocked": proxy.attempts,
+            "offline_camera_boundary": "PASS"
+            if not proxy.attempts
+            and all(row["offline_camera_boundary"] == "PASS" for row in results)
+            else "BLOCKED",
+            "strict_offline_release": "BLOCKED"
+            if proxy.attempts or any(row["gaps"] or row["app_outbound_blocked"] for row in results)
+            else "PASS",
+        }
         print(json.dumps(report, indent=2))
         return 1 if report["strict_offline_release"] != "PASS" else 0
     finally:
