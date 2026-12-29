@@ -4,13 +4,16 @@
  * onmodel / export / drafts routes added in T4/T5.
  */
 
-import React, { createContext, useCallback, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useRef, useState } from "react";
+import { createExportRequestCoordinator, type ExportRequestCoordinator } from "../lib/exportRequest";
 import { navigateTo, type NavigationTarget, type Route } from "./routeState";
 
 export type { Route } from "./routeState";
 
 interface NavState extends NavigationTarget {
   navigate: (r: Route, itemId?: string) => void;
+  exportRequests: ExportRequestCoordinator;
+  getCurrentTarget: () => NavigationTarget;
 }
 
 const NavContext = createContext<NavState | null>(null);
@@ -29,10 +32,21 @@ export function NavProvider(props: {
     route: props.initial ?? "capture",
     exportItemId: null,
   });
+  const targetRef = useRef(target);
+  const [exportRequests] = useState(createExportRequestCoordinator);
   const navigate = useCallback((r: Route, itemId?: string): void => {
-    setTarget((current) => navigateTo(current, r, itemId));
-  }, []);
-  const value: NavState = { ...target, navigate };
+    const current = targetRef.current;
+    const next = navigateTo(current, r, itemId);
+    // Invalidate synchronously, before React can unmount the Export screen.
+    if (current.route === "export" &&
+        (next.route !== "export" || next.exportItemId !== current.exportItemId)) {
+      exportRequests.invalidate();
+    }
+    targetRef.current = next;
+    setTarget(next);
+  }, [exportRequests]);
+  const getCurrentTarget = useCallback(() => targetRef.current, []);
+  const value: NavState = { ...target, navigate, exportRequests, getCurrentTarget };
   return (
     <NavContext.Provider value={value}>{props.children}</NavContext.Provider>
   );

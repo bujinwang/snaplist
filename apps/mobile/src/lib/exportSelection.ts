@@ -24,17 +24,27 @@ export interface ExportSelection {
   localItemId: string;
   serverItemId: string | null;
   marketplace: MarketplaceWire;
+  /** In-memory identity/content snapshot, never logged or sent. */
+  garmentSnapshot: string;
 }
 
 export function exportSelectionFor(
   item: DraftItem | null,
   marketplace: MarketplaceWire,
 ): ExportSelection | null {
-  return item
+  return item && item.status === "done" && !item.blocked_by_quota
     ? {
         localItemId: item.item_id,
         serverItemId: item.server_item_id ?? null,
         marketplace,
+        // Attribute edits, photo/asset rebinding and retry of the same draft
+        // are different content even when the local/server item IDs match.
+        garmentSnapshot: JSON.stringify([
+          item.server_job_id, item.idempotency_key, item.created_at,
+          item.photo_sha256, item.source_uri, item.capture_source,
+          item.originalColor, item.prettifiedColor, item.attributes,
+          item.on_model_state, item.on_model_urls, item.retry_count,
+        ]),
       }
     : null;
 }
@@ -48,6 +58,7 @@ export function sameExportSelection(
     b !== null &&
     a.localItemId === b.localItemId &&
     a.serverItemId === b.serverItemId &&
-    a.marketplace === b.marketplace
+    a.marketplace === b.marketplace &&
+    a.garmentSnapshot === b.garmentSnapshot
   );
 }
