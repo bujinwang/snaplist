@@ -25,7 +25,7 @@
  * The free-tier wall emits `paywall_impression` with `trigger: export_limit`.
  */
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -35,6 +35,14 @@ import {
 } from "react-native";
 
 import { useDrafts } from "../offline/DraftsProvider";
+import { useNav } from "../navigation/NavContext";
+import type { DraftItem } from "../lib/types";
+import {
+  exportSelectionFor,
+  sameExportSelection,
+  selectExportDraft,
+  type ExportSelection,
+} from "../lib/exportSelection";
 import { PaywallCard } from "./Paywall";
 import { buildCsvPreview, csvBytes } from "../lib/csv";
 import { hasApi } from "../lib/env";
@@ -85,6 +93,7 @@ interface DeliveredView {
 
 export function ExportScreen(): JSX.Element {
   const drafts = useDrafts();
+  const nav = useNav();
 
   const reviewable = useMemo(
     () =>
@@ -93,11 +102,12 @@ export function ExportScreen(): JSX.Element {
   );
 
   const [marketplace, setMarketplace] = useState<MarketplaceId>("ebay");
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [showLimitWall, setShowLimitWall] = useState(false);
   const [exportCount, setExportCount] = useState(0);
   const [busy, setBusy] = useState(false);
+  const exportInFlight = useRef(false);
+  const [outcomeFor, setOutcomeFor] = useState<ExportSelection | null>(null);
   const [liveFailure, setLiveFailure] = useState<string | null>(null);
   const [delivered, setDelivered] = useState<DeliveredView | null>(null);
   /** The 402's own plan/limit/used, so the wall shows this seller's ceiling. */
@@ -105,8 +115,16 @@ export function ExportScreen(): JSX.Element {
   /** The real platform hand-off (share sheet / clipboard), injected into `runLiveExport`. */
   const delivery = useMemo(() => createCsvDelivery(), []);
 
-  const selectedItem =
-    reviewable.find((it) => it.item_id === selectedItemId) ?? reviewable[0] ?? null;
+  const selectedItem = selectExportDraft(reviewable, nav.exportItemId);
+  const visibleOutcome = sameExportSelection(
+    outcomeFor,
+    exportSelectionFor(selectedItem, marketplace),
+  );
+  // An in-flight response may complete after the selected item's readiness
+  // or server binding changes. Never show its data as another item's CSV.
+  const selectedDelivered = visibleOutcome ? delivered : null;
+  const selectedCopied = visibleOutcome && copied;
+  const selectedFailure = visibleOutcome ? liveFailure : null;
 
   // Preview before the tap. In live mode this is the offline estimator; the real CSV replaces
   // it once the server answers (below).
@@ -115,14 +133,16 @@ export function ExportScreen(): JSX.Element {
     return buildCsvPreview([selectedItem], marketplace);
   }, [selectedItem, marketplace]);
 
-  const shownCsv = delivered?.csv ?? previewCsv;
+  const shownCsv = selectedDelivered?.csv ?? previewCsv;
 
   const note = MARKETPLACES.find((m) => m.id === marketplace)?.note;
 
   /** Live path: POST /v1/exports, then delivered-only-on-success (see `runLiveExport`). */
-  const handleLiveExport = async (): Promise<void> => {
-    if (!selectedItem) return;
-    const serverItemId = selectedItem.server_item_id;
+  const handleLiveExport = async (
+    item: DraftItem,
+    market: MarketplaceId,
+  ): Promise<void> => {
+    const serverItemId = item.server_item_id;
     if (!serverItemId) {
       setLiveFailure(
         "This item has not reached the server yet. Wait for it to finish processing, then try again.",
@@ -130,66 +150,58 @@ export function ExportScreen(): JSX.Element {
       return;
     }
 
-    setCopied(false);
-    setLiveFailure(null);
-    setDelivered(null);
-    setQuotaWallInfo(null);
-    setBusy(true);
-
     const sink: ExportEventSink = {
       clicked: (fields) => track("export_clicked", fields),
       delivered: (fields) => track("export_delivered", fields),
     };
 
-    try {
-      const result = await runLiveExport({
-        client: api,
-        itemId: serverItemId,
-        marketplace: toMarketplaceWire(marketplace),
-        sink,
-        delivery,
-      });
-      if (!result.ok) {
-        // No delivery: `export_clicked` stands alone; `export_delivered` was not emitted.
-        if (result.quotaExceeded) {
-          setQuotaWallInfo(result.quota ?? null);
-          setShowLimitWall(true);
-        }
-        // The server may still have produced a file; show its CSV so the seller can read it,
-        // but `copied` stays false and the copy says the hand-off did not complete.
-        if (result.fileProduced) {
-          const file = result.fileProduced;
-          setDelivered({
-            csv: file.csv,
-            bytes: file.bytes,
-            rowCount: file.row_count,
-            requiresManualColumns: file.requires_manual_columns,
-            refusedCount: file.refused.length,
-            warnings: file.warnings,
-          });
-        }
-        setLiveFailure(result.message);
-        return;
+    const result = await runLiveExport({
+      client: api,
+      itemId: serverItemId,
+      marketplace: toMarketplaceWire(market),
+      sink,
+      delivery,
+    });
+    if (!result.ok) {
+      // No delivery: `export_clicked` stands alone; `export_delivered` was not emitted.
+      if (result.quotaExceeded) {
+        setQuotaWallInfo(result.quota ?? null);
+        setShowLimitWall(true);
       }
-      const file = result.delivered;
-      setDelivered({
-        csv: file.csv,
-        bytes: file.bytes,
-        rowCount: file.row_count,
-        requiresManualColumns: file.requires_manual_columns,
-        refusedCount: file.refused.length,
-        warnings: file.warnings,
-      });
-      // Only now did the seller actually receive the file (share resolved / clipboard wrote).
-      setCopied(true);
-    } finally {
-      setBusy(false);
+      // The server may still have produced a file; show its CSV so the seller can read it,
+      // but `copied` stays false and the copy says the hand-off did not complete.
+      if (result.fileProduced) {
+        const file = result.fileProduced;
+        setDelivered({
+          csv: file.csv,
+          bytes: file.bytes,
+          rowCount: file.row_count,
+          requiresManualColumns: file.requires_manual_columns,
+          refusedCount: file.refused.length,
+          warnings: file.warnings,
+        });
+      }
+      setLiveFailure(result.message);
+      return;
     }
+    const file = result.delivered;
+    setDelivered({
+      csv: file.csv,
+      bytes: file.bytes,
+      rowCount: file.row_count,
+      requiresManualColumns: file.requires_manual_columns,
+      refusedCount: file.refused.length,
+      warnings: file.warnings,
+    });
+    // Only now did the seller actually receive the file (share resolved / clipboard wrote).
+    setCopied(true);
   };
 
-  /** Mock path: unchanged behaviour (no backend). */
-  const handleMockExport = async (): Promise<void> => {
-    if (!selectedItem) return;
+  /** Mock path: simulated behavior only (no backend). */
+  const handleMockExport = async (
+    item: DraftItem,
+    market: MarketplaceId,
+  ): Promise<void> => {
     if (!drafts.isPro && exportCount >= MOCK_EXPORT_LIMIT) {
       // Publish the mock cap as data instead of hardcoding it in the wall copy.
       setQuotaWallInfo({
@@ -201,14 +213,13 @@ export function ExportScreen(): JSX.Element {
       setShowLimitWall(true);
       return;
     }
-    setCopied(false);
     const start = Date.now();
-    const preview = buildCsvPreview([selectedItem], marketplace);
+    const preview = buildCsvPreview([item], market);
     const exportLatency = Date.now() - start;
 
     track("export_clicked", {
-      item_id: eventItemId(selectedItem),
-      marketplace,
+      item_id: eventItemId(item),
+      marketplace: market,
       row_count: 1,
       export_latency_ms: exportLatency,
     });
@@ -216,8 +227,8 @@ export function ExportScreen(): JSX.Element {
     await delay(300); // simulate writing/downloading the file
     const bytes = csvBytes(preview);
     track("export_delivered", {
-      item_id: eventItemId(selectedItem),
-      marketplace,
+      item_id: eventItemId(item),
+      marketplace: market,
       row_count: 1,
       bytes,
       delivery_latency_ms: Date.now() - start,
@@ -227,12 +238,41 @@ export function ExportScreen(): JSX.Element {
     setExportCount((c) => c + 1);
   };
 
+  const clearOutcome = (): void => {
+    setOutcomeFor(null);
+    setCopied(false);
+    setDelivered(null);
+    setLiveFailure(null);
+  };
+
   const handleExport = async (): Promise<void> => {
-    if (hasApi) await handleLiveExport();
-    else await handleMockExport();
+    // A ref guards two presses before React commits the disabled button.
+    if (!selectedItem || exportInFlight.current) return;
+    const item = selectedItem;
+    const market = marketplace;
+    exportInFlight.current = true;
+    setBusy(true);
+    clearOutcome();
+    setOutcomeFor(exportSelectionFor(item, market));
+    setQuotaWallInfo(null);
+    // A single automatically selected item becomes an explicit choice as
+    // soon as the seller exports it, even if the draft queue later changes.
+    nav.navigate("export", item.item_id);
+    try {
+      if (hasApi) await handleLiveExport(item, market);
+      else await handleMockExport(item, market);
+    } catch {
+      // A delivery adapter exception must not leave Export locked forever
+      // or imply a successful delivery.
+      setLiveFailure("We couldn't complete the export. Check your item and try again.");
+    } finally {
+      exportInFlight.current = false;
+      setBusy(false);
+    }
   };
 
   const canExport = !busy && selectedItem !== null;
+  const missingRequestedItem = nav.exportItemId !== null && selectedItem === null;
 
   return (
     <View style={styles.body}>
@@ -249,7 +289,9 @@ export function ExportScreen(): JSX.Element {
 
       {reviewable.length === 0 ? (
         <Text style={styles.empty}>
-          Nothing to export yet. Capture, review and approve an item first.
+          {missingRequestedItem
+            ? "The item you selected is no longer ready to export. Return to Review or Drafts."
+            : "Nothing to export yet. Capture and review an item first."}
         </Text>
       ) : (
         <ScrollView style={styles.scroll}>
@@ -264,10 +306,13 @@ export function ExportScreen(): JSX.Element {
                   marketplace === m.id && styles.optSelected,
                   pressed && styles.pressed,
                 ]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: marketplace === m.id, disabled: busy }}
+                disabled={busy}
                 onPress={() => {
+                  if (exportInFlight.current) return;
                   setMarketplace(m.id);
-                  setDelivered(null);
-                  setCopied(false);
+                  clearOutcome();
                 }}
               >
                 <Text
@@ -293,10 +338,14 @@ export function ExportScreen(): JSX.Element {
                   selectedItem?.item_id === it.item_id && styles.optSelected,
                   pressed && styles.pressed,
                 ]}
+                accessibilityRole="button"
+                accessibilityLabel={`Select item ${idx + 1}`}
+                accessibilityState={{ selected: selectedItem?.item_id === it.item_id, disabled: busy }}
+                disabled={busy}
                 onPress={() => {
-                  setSelectedItemId(it.item_id);
-                  setDelivered(null);
-                  setCopied(false);
+                  if (exportInFlight.current) return;
+                  nav.navigate("export", it.item_id);
+                  clearOutcome();
                 }}
               >
                 <Text
@@ -312,10 +361,18 @@ export function ExportScreen(): JSX.Element {
             ))}
           </View>
 
+          {selectedItem === null ? (
+            <Text style={styles.note} accessibilityLiveRegion="polite">
+              {missingRequestedItem
+                ? "The item you selected is no longer ready. Choose another completed item."
+                : "Choose the item you want to export."}
+            </Text>
+          ) : null}
+
           {/* CSV preview (live: the server's file once delivered) */}
           <Text style={styles.sectionTitle}>
-            {delivered
-              ? copied
+            {selectedDelivered
+              ? selectedCopied
                 ? "Exported CSV"
                 : "CSV from the server"
               : "CSV preview"}
@@ -330,40 +387,42 @@ export function ExportScreen(): JSX.Element {
               (!canExport || busy) && styles.exportBtnDisabled,
               pressed && styles.pressed,
             ]}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: !canExport }}
             disabled={!canExport || busy}
             onPress={() => void handleExport()}
           >
             <Text style={styles.exportBtnText}>
               {busy
                 ? "Exporting…"
-                : copied
-                  ? "Shared / copied. Export again"
-                  : "Copy / share CSV"}
+                : selectedCopied
+                  ? (hasApi ? "Shared / copied. Export again" : "Demo complete. Simulate again")
+                  : (hasApi ? "Copy / share CSV" : "Simulate CSV export")}
             </Text>
           </Pressable>
 
-          {liveFailure ? <Text style={styles.failure}>{liveFailure}</Text> : null}
+          {selectedFailure ? <Text style={styles.failure} accessibilityLiveRegion="polite">{selectedFailure}</Text> : null}
 
-          {delivered && copied ? (
+          {selectedDelivered && selectedCopied ? (
             <Text style={styles.copied}>
-              {`Export complete (${delivered.bytes} bytes, ${delivered.rowCount} ${
-                delivered.rowCount === 1 ? "row" : "rows"
+              {`Export complete (${selectedDelivered.bytes} bytes, ${selectedDelivered.rowCount} ${
+                selectedDelivered.rowCount === 1 ? "row" : "rows"
               }).`}
-              {delivered.refusedCount > 0
-                ? ` ${delivered.refusedCount} item${
-                    delivered.refusedCount === 1 ? "" : "s"
+              {selectedDelivered.refusedCount > 0
+                ? ` ${selectedDelivered.refusedCount} item${
+                    selectedDelivered.refusedCount === 1 ? "" : "s"
                   } could not be exported.`
                 : ""}
-              {delivered.requiresManualColumns.length > 0
-                ? ` Fill these columns before uploading: ${delivered.requiresManualColumns.join(", ")}.`
+              {selectedDelivered.requiresManualColumns.length > 0
+                ? ` Fill these columns before uploading: ${selectedDelivered.requiresManualColumns.join(", ")}.`
                 : ""}
-              {delivered.warnings.length > 0
-                ? ` ${delivered.warnings.join(" ")}`
+              {selectedDelivered.warnings.length > 0
+                ? ` ${selectedDelivered.warnings.join(" ")}`
                 : ""}
             </Text>
           ) : null}
 
-          {!hasApi && copied ? (
+          {!hasApi && selectedCopied ? (
             <Text style={styles.copied}>
               Mock write complete ({csvBytes(shownCsv)} bytes). No real file is written in
               mock mode; live mode uses the OS share sheet / clipboard.

@@ -4,13 +4,13 @@
  * onmodel / export / drafts routes added in T4/T5.
  */
 
-import React, { createContext, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useState } from "react";
+import { navigateTo, type NavigationTarget, type Route } from "./routeState";
 
-export type Route = "capture" | "review" | "onmodel" | "export" | "drafts";
+export type { Route } from "./routeState";
 
-interface NavState {
-  route: Route;
-  navigate: (r: Route) => void;
+interface NavState extends NavigationTarget {
+  navigate: (r: Route, itemId?: string) => void;
 }
 
 const NavContext = createContext<NavState | null>(null);
@@ -25,8 +25,14 @@ export function NavProvider(props: {
   children: React.ReactNode;
   initial?: Route;
 }): JSX.Element {
-  const [route, setRoute] = useState<Route>(props.initial ?? "capture");
-  const value: NavState = { route, navigate: setRoute };
+  const [target, setTarget] = useState<NavigationTarget>({
+    route: props.initial ?? "capture",
+    exportItemId: null,
+  });
+  const navigate = useCallback((r: Route, itemId?: string): void => {
+    setTarget((current) => navigateTo(current, r, itemId));
+  }, []);
+  const value: NavState = { ...target, navigate };
   return (
     <NavContext.Provider value={value}>{props.children}</NavContext.Provider>
   );

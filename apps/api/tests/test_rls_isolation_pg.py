@@ -13,7 +13,7 @@ It is skipped unless `SNAPLIST_TEST_PG` points at a scratch database built from 
 behind `verify/local_supabase_shim.sql`. Supabase-hosted RLS / PG15 / PostgREST stays UNVERIFIED:
 this proves the policy logic on a vanilla Postgres 14, which is the most that can be claimed here.
 
-The `authenticated` role is given `select/insert/update/delete` on every table (as PostgREST would),
+The `authenticated` role is given `select/insert/update/delete` on the two tables under test,
 so a pass here means "the *policies* enforce isolation", not "the *grants* do". A leaked row is a
 policy failure, and the test fails loudly.
 """
@@ -56,7 +56,7 @@ def auth_conn() -> psycopg.Connection:
     # PostgREST would grant these; the test proves the *policies* still win.
     conn.execute("grant usage on schema public to authenticated")
     conn.execute(
-        "grant select, insert, update, delete on all tables in schema public to authenticated"
+        "grant select, insert, update, delete on public.items, public.usage_events to authenticated"
     )
     conn.execute("grant usage, select on all sequences in schema public to authenticated")
     yield conn

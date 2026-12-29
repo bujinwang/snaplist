@@ -47,7 +47,8 @@ for migration in \
   0002_events.sql \
   0003_events_item_id.sql \
   0004_repository_parity.sql \
-  0005_stripe_webhook_receipts.sql
+  0005_stripe_webhook_receipts.sql \
+  0006_profile_plan_permissions.sql
 do
   printf 'pg_setup: applying %s\n' "$migration"
   _psql -d "$PGDATABASE" -f "infra/migrations/$migration"

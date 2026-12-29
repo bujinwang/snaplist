@@ -98,34 +98,81 @@ curl -s localhost:8000/readyz | jq
 ```bash
 brew install supabase/tap/supabase
 supabase start                 # prints the local URL + keys; put them in .env
-supabase db reset              # applies infra/migrations/*.sql
+# Apply the numbered SQL files in infra/migrations in order to the local database.
 ```
 
 **Unblocks:** E5-T1 … E5-T5 (schema, endpoints, storage, auth), E6-T1 (mobile sign-in),
 E8-T3 (quota ledger), and every `curl` acceptance in PLAN.md. `/health` and `/readyz` work
 without it; nothing that touches data does.
 
-## 3. Stripe Checkout and subscription webhooks
+## 3. Stripe Checkout and subscription webhooks — activation held
 
-For PostgreSQL deployments, apply `infra/migrations/0005_stripe_webhook_receipts.sql`
-before deploying this version of the billing service. SQLite creates the receipt table on startup.
+**Do not configure a real Stripe account, connect a provider webhook, collect payments or
+enable the client payment flow.** Complete credentials and schema are insufficient. The
+current implementation intentionally does not create Checkout sessions, consume webhook
+receipts, or change entitlement plans. No runtime configuration bypass exists.
 
-1. Set `STRIPE_SECRET` to the Stripe sandbox secret key for development. Configure
-   monthly recurring prices for Starter ($19) and Pro ($49) in the same Stripe account and
-   mode. Put their IDs in `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO`.
-2. Set `STRIPE_CHECKOUT_SUCCESS_URL` and `STRIPE_CHECKOUT_CANCEL_URL` to the exact
-   merchant-owned return URLs the client will send. The success URL can include Stripe's
-   literal `{CHECKOUT_SESSION_ID}` placeholder.
-3. Run `stripe listen --forward-to localhost:8000/v1/webhooks/stripe` and configure
-   `STRIPE_WEBHOOK_SECRET` with its signing secret. For a deployed endpoint, use the signing
-   secret for that endpoint. Restart the API after changing configuration.
-4. Send an authenticated `POST /v1/checkout` with `plan` set to `starter` or `pro`,
-   plus the two return URLs. Clients can send an `Idempotency-Key` per purchase attempt
-   and reuse it when retrying the same request. Open the returned `checkout_url` and complete
-   a test payment. Verify the seller's plan with `GET /v1/usage` after webhook delivery.
-5. Exercise cancellation in Stripe's sandbox and verify the seller's plan returns to Free
-   after `customer.subscription.deleted`. Closing or abandoning the checkout page leaves
-   the seller's existing plan in place.
+The remaining release gates are durable per-seller Checkout reservation, authoritative
+session/subscription/account/price binding, event ordering and reconciliation, and
+independently reviewed identity, database and provider isolation. See
+[backend handoff](HANDOFF-backend.md#required-design-before-removing-activation-hold)
+and [billing hold](../apps/api/BLOCKED.md).
+
+### Prepare PostgreSQL
+
+For billing verification, use only a fresh disposable database. Do not apply migrations
+to an existing or hosted database as part of this work. Migrations 0005–0006 and the
+readiness query can be exercised against a fresh fixture with migrations 0001–0006
+and the local Supabase shim.
+
+The checked-in isolated verifier requires the already-local pinned PostgreSQL 18.7
+ARM64 image and a local Unix Docker endpoint; it does not pull an image. It uses a fresh
+container with no network, published port or host bind, applies the migrations over the
+container's private Unix socket, verifies the query rejects disabled profiles RLS, then
+removes the exact disposable container:
+
+```bash
+bash apps/api/tests/verify_billing_schema_disposable.sh
+```
+
+Run from the repository root with no real customer data or credentials. This verifies
+the base schema capability query, not the full PostgreSQL API suite, hosted Supabase
+compatibility or all policy semantics. Do not run `infra/ci/pg_setup.sh` or
+`make test-pg` against ambient environment settings: the setup rebuilds a database
+and the PostgreSQL tests truncate data.
+
+### Verify the activation hold with synthetic fixtures
+
+Use a clean worktree with dependencies installed, no `.env`, no actual provider keys,
+and an isolated temporary home/storage. The test fixtures use in-process HTTP requests,
+mocked Stripe transport, synthetic signatures and SQLite; PostgreSQL-dependent cases
+are intentionally skipped without a PostgreSQL fixture.
+
+```bash
+TMP=$(mktemp -d)
+trap 'rm -rf -- "$TMP"' EXIT
+env -i PATH="$PATH" HOME="$TMP" TMPDIR="$TMP" ENV=test \
+  SNAPLIST_DB=:memory: SNAPLIST_STORAGE_BACKEND=local \
+  SNAPLIST_STORAGE_DIR="$TMP/storage" \
+  .venv/bin/python -m pytest -o addopts='' -q apps/api/tests/test_checkout.py \
+  apps/api/tests/test_webhooks.py apps/api/tests/test_billing_db.py \
+  apps/api/tests/test_billing_blocked.py
+```
+
+Expected behaviour: missing Checkout configuration returns 501; invalid mode or
+incomplete schema returns 503. Even fully configured free-seller synthetic Checkout
+returns 503 without provider requests or a Checkout URL; the already-paid seller
+conflict remains 409. Missing webhook secret returns 503, invalid signatures return
+400, and otherwise-valid signed events return 503 without consuming a receipt or
+changing a plan. No real provider connectivity, payment, cancellation or replay
+success is claimed.
+
+`GET /readyz` distinguishes base schema capability (`migrations_applied`,
+`billing_schema_ready`), explicit environment/key mode (`billing_mode_ready`) and
+activation (`billing_activation_ready: false`). Overall readiness remains false.
+SQLite is a synthetic-only fixture. Price verification remains a separate read-only
+helper with mocked transport tests; Checkout itself does not call it while held.
+Passing the refusal tests or schema query does not authorize activation.
 
 ## 4. FASHN — `FASHN_API_KEY`
 
@@ -203,8 +250,8 @@ quoted from a local measured report, not invented, and `$/item` remains `UNMEASU
 | `SUPABASE_SERVICE_KEY` | E5-T2/T4/T5, E8-T2 | yes — local Supabase prints one |
 | `SUPABASE_JWKS_URL` / `SUPABASE_JWT_SECRET` | E5-T5 auth (one or both; JWKS is the current ES256 flow, the secret the legacy HS256 flow) | yes — local Supabase |
 | `SUPABASE_ANON_KEY` | E6-T1 mobile sign-in | yes — local Supabase |
-| `STRIPE_SECRET` | E8-T1, E7-T5 | partly — E8-T3 does not need it |
-| `STRIPE_WEBHOOK_SECRET` | E8-T2 | yes — `stripe listen` |
+| `STRIPE_SECRET` | E8-T1, E7-T5 — activation held | synthetic fixtures only; credentials do not unblock billing |
+| `STRIPE_WEBHOOK_SECRET` | E8-T2 — activation held | synthetic signed events only; no provider connection |
 | `FASHN_API_KEY` | E4-T1, E4-T3, any on-model demo | **no** |
 | `MODAL_TOKEN_ID/SECRET` | E5-T3 deploy, E4-T2 | partly — run the worker in-process |
 | `VLM_API_KEY` | E3-T2, E3-T3 | **no** on a clean checkout (the key is still required); it **was** unblocked on this machine on 2026-11-08 (40 real provider calls ran), but as of 2026-11-14 there is no `.env` here and the collected artifact is gone — re-run `collect_attrs` to restore it |
