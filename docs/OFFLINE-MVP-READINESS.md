@@ -7,28 +7,26 @@ device and controlled provider validation, not another layer of mock proofs.
 
 ## 1. What is actually proven
 
-This is an evidence snapshot, not a live GitHub/CI status claim. Reviewed
-candidate `52e7bc8e19a934947676bca7c571f6a7ea19305e` is the PR #98 integration
-candidate, based on last observed local `origin/master`
-`43ee98f4090e5945f7745a5cff63f9afb9a007fe` (PR #97 merged).
-Before relying on #98, confirm its exact head, green CI and merge against
-current master. Do not re-label a candidate as deployed just because it passed.
+This is an evidence snapshot, not a live deployment claim. PR #98 exact
+reviewed head `52e7bc8e19a934947676bca7c571f6a7ea19305e` passed GitHub CI
+and merged to master at `70b313ea8f436a0ba651cd4e49e9e4805da5dd12`
+on December 29, 2026. No production deployment was performed.
 
 | Boundary and revision | Evidence (synthetic/local) | Decision |
 |---|---|---|
 | Merged PR #93 `b49bec6` and preceding #91/#92 | Exact export selection, response metadata/CSV logical row validation, async selection and credential-resolved dispatch guards. These prevent sending/delivering stale selections where possible; cannot recall an already-sent request or OS action. | Functional guard verified, not production OS behavior. |
 | Merged PR #95 `4ee5d78`, #96 `629962a` | Offline bundled Expo mock UI, 1280×900 and 390×844: keyboard navigation/shutter/selection, selected item and marketplace, honest image swatches, three local simulated export successes then blocked fourth, cap survives re-entry/reload, draft persistence. Zero camera/worker/CDN requests, outbound attempts, page errors or actual OS delivery. `strict_offline_release: PASS` is the **mock UI gate only**. | Demo ready. |
 | Merged PR #97 `43ee98f` (slice `209647b`) | Fresh 390×844 scratch Expo Review/Export against actual FastAPI + temporary SQLite, two synthetic drafts. Actual PATCH 200, export 200, exact second item/CSV, event 202 and foreign export 404; clipboard deliberately denied. Completed fixture job/asset metadata was seeded, not uploaded or processed in this earlier slice. | Historical connected slice. |
-| PR #98 candidate `52e7bc8` (actual harness `90740a1`; documentation correction `5dd7f0b`) | New browser action uses a generated 256×320 schematic JPEG in an explicit **test-only intake form**, sends actual create 202 / signed PUT 201, sees queued then done, fetches actual AssetPack 200. Real local worker handles three synthetic items with mask/extraction stubs. Source/derived SHA-256, owner/item binding and signed derived PNG retrieval verified. Unchanged app Review edits exact newly created item (PATCH 200), exports its single CSV row (200), matching signed PicURL and eBay condition ID 7000; actual export-clicked event 202 and foreign export denied 404. Denied clipboard produces honest failure, no delivered event; zero browser camera/worker/live-camera chunk or nonlocal/proxy requests and page errors. Twice passed at 390×844. | Candidate is a coherent connected offline **wiring** demo, not production capture. |
+| Merged PR #98 `70b313e` (reviewed head `52e7bc8`) (actual harness `90740a1`; documentation correction `5dd7f0b`) | New browser action uses a generated 256×320 schematic JPEG in an explicit **test-only intake form**, sends actual create 202 / signed PUT 201, sees queued then done, fetches actual AssetPack 200. Real local worker handles three synthetic items with mask/extraction stubs. Source/derived SHA-256, owner/item binding and signed derived PNG retrieval verified. Unchanged app Review edits exact newly created item (PATCH 200), exports its single CSV row (200), matching signed PicURL and eBay condition ID 7000; actual export-clicked event 202 and foreign export denied 404. Denied clipboard produces honest failure, no delivered event; zero browser camera/worker/live-camera chunk or nonlocal/proxy requests and page errors. Twice passed at 390×844. | Merged proof is a coherent connected offline **wiring** demo, not production capture. |
 
-The latest targeted candidate verification was **239/239 mobile tests**,
+The latest targeted PR #98 verification was **239/239 mobile tests**,
 **27/27 API export tests**, mobile TypeScript and repo-wide pinned Ruff,
 locked cached Expo export and actual fresh Chromium fixture journey.
 These counts refer to their specific suites, not a total CI suite. The
 independent earlier [QA baseline](HANDOFF-qa-kickoff.md) on `9018a19` was
 81 shared JS tests, 203 mobile tests, 1,186 Python passed, 11 skipped,
 1 xfailed, one deprecation warning; it is **historical**, not a rerun on
-this newer candidate. Skips and expected failures are not passes.
+this newer merged slice. Skips and expected failures are not passes.
 
 Keep these three levels distinct:
 
@@ -81,7 +79,7 @@ OUT=$(mktemp -d)
   --dist "$OUT" --chromium-executable /path/to/existing/chromium
 rm -rf -- "$OUT" # Only the just-created temporary output.
 
-# After PR #98 is available at the exact reviewed revision:
+# With merged PR #98 included:
 # Must report connected_fixture_slice: PASS (exit 0).
 /path/to/playwright-python apps/mobile/test/connected-fixture-acceptance.py \
   --api-python /path/to/locked/api-venv/bin/python \
@@ -117,9 +115,8 @@ Never use the scratch form, synthetic identity or bridge in a real deployment.
 
 ## 4. Practical handoff and next decision
 
-1. **Done now:** hand over the private offline walkthrough; integrate #98 only
-   after exact reviewed head/CI confirmation. Record the commit and the
-   actual PASS output. Freeze this acceptance scope unless a regression
+1. **Done now:** hand over the private offline walkthrough; #98 is integrated
+   after exact reviewed head/CI confirmation. Freeze this acceptance scope unless a regression
    appears; no more mock-only proof increments for their own sake.
 2. **Request one owner decision:** approve a local iOS/Android test-device
    session (or simulator where appropriate), specific device/build target
