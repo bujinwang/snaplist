@@ -17,6 +17,7 @@
 
 import {
   ApiError,
+  ExportDispatchCancelled,
   type ApiClient,
   type CreateExportInput,
   type ExportBatchResponse,
@@ -200,13 +201,15 @@ export async function runLiveExport(params: {
   now?: () => number;
   /** False once the original local export intent is no longer current. */
   isCurrent?: () => boolean;
+  /** Locally observed identity at the start of the export, not provider-verified. */
+  expectedUserId?: string | null;
 }): Promise<LiveExportResult> {
   const { client, itemId, marketplace, sink, delivery } = params;
   const now = params.now ?? (() => Date.now());
   const start = now();
   const current = params.isCurrent ?? (() => true);
   const stale = (): LiveExportResult => ({
-    ok: false, message: "Export selection changed. No new delivery was initiated.",
+    ok: false, message: "Export selection or sign-in changed. No new delivery was initiated.",
     quotaExceeded: false, cancelled: true,
   });
   if (!current()) return stale();
@@ -224,9 +227,9 @@ export async function runLiveExport(params: {
   let batch: ExportBatchResponse;
   try {
     const input: CreateExportInput = { marketplace, item_ids: [itemId] };
-    batch = await client.createExport(input);
+    batch = await client.createExport(input, { isCurrent: current, expectedUserId: params.expectedUserId });
   } catch (error) {
-    if (!current()) return stale();
+    if (error instanceof ExportDispatchCancelled || !current()) return stale();
     return {
       ok: false,
       message: describeExportFailure(error),

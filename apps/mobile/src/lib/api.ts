@@ -15,27 +15,26 @@
 import { config } from "./env";
 import {
   buildAuthHeaders,
+  captureExportAuth,
   createApiClient,
   normalizeApiBase,
   type ApiAuthCredentials,
   type ApiClient,
+  type ExportAuthSource,
 } from "./apiCore";
 
 export * from "./apiCore";
 export { uploadSource } from "./upload";
 
 /** How `AuthProvider` hands the current identity to the API layer. */
-export interface ApiAuthSource {
-  /** The Supabase access token, or null when there is no session. */
-  getAccessToken: () => Promise<string | null>;
-  /** The anonymous / signed-in user id used for the local-dev header. */
-  getUserId: () => string | null;
-}
+export type ApiAuthSource = ExportAuthSource;
 
 let authSource: ApiAuthSource | null = null;
+let authSourceRevision = 0;
 
 export function configureApiAuth(source: ApiAuthSource | null): void {
   authSource = source;
+  authSourceRevision += 1;
 }
 
 /** Resolve the credentials for the next request. */
@@ -63,4 +62,5 @@ export const apiBase = normalizeApiBase(config.apiBase);
 export const api: ApiClient = createApiClient({
   baseUrl: apiBase,
   getAuth: currentAuthCredentials,
+  getExportAuth: () => captureExportAuth(() => ({ source: authSource, revision: authSourceRevision })),
 });

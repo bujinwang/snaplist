@@ -800,3 +800,202 @@ test("invalid CSV records fail closed despite correct row metadata", async () =>
     assert.equal(result.message, "We couldn't verify the export response, so nothing was shared or copied. Try again.");
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Guarded local dispatch: no provider, actual network, or session verification.
+// ---------------------------------------------------------------------------------------------
+
+test("a known observed user mismatch after deferred auth fails closed before fetch", async () => {
+  let resolveAuth;
+  let authStarted;
+  const started = new Promise(resolve => { authStarted = resolve; });
+  const pending = new Promise(resolve => { resolveAuth = resolve; });
+  const fetchImpl = recordingFetch(() => responseOf({ body: batch() }));
+  const client = createApiClient({
+    baseUrl: "https://example.invalid/", getAuth: () => { authStarted(); return pending; }, fetchImpl,
+  });
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const running = runLiveExport({
+    client, itemId: ITEM_ID, marketplace: "ebay", expectedUserId: "local-before",
+    sink, delivery, isCurrent: () => true, // mismatch is rejected even if the caller guard missed it
+  });
+  await started;
+  resolveAuth({ accessToken: "new-token-fixture", userId: "local-after" });
+  const result = await running;
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(result.fileProduced, undefined);
+  assert.equal(fetchImpl.calls.length, 0);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+  assert.doesNotMatch(JSON.stringify(result), /new-token-fixture|local-after/);
+});
+
+test("paired export auth aborts source replacement/restoration and observed identity change during lookup", async () => {
+  const { captureExportAuth } = core;
+  for (const change of ["replace", "restore", "observed-user"]) {
+    let currentUser = "synthetic-user";
+    let sourceRevision = 1;
+    let resolveToken;
+    let tokenStarted;
+    const started = new Promise(resolve => { tokenStarted = resolve; });
+    const pending = new Promise(resolve => { resolveToken = resolve; });
+    const originalSource = {
+      getUserId: () => currentUser,
+      getAccessToken: () => { tokenStarted(); return pending; },
+    };
+    let source = originalSource;
+    const getExportAuth = () => captureExportAuth(() => ({ source, revision: sourceRevision }));
+    const fetchImpl = recordingFetch(() => responseOf({ body: batch() }));
+    const client = createApiClient({ baseUrl: "https://example.invalid/", getExportAuth, fetchImpl });
+    const { events, sink } = sinkRecorder();
+    const { delivery, calls } = delivering();
+    const running = runLiveExport({
+      client, itemId: ITEM_ID, marketplace: "ebay", expectedUserId: "synthetic-user",
+      sink, delivery, isCurrent: () => true,
+    });
+    await started;
+    if (change === "observed-user") currentUser = "changed-user";
+    else {
+      source = { getUserId: () => "synthetic-user", getAccessToken: async () => "other-token" };
+      sourceRevision++;
+      if (change === "restore") { source = originalSource; sourceRevision++; }
+    }
+    resolveToken("old-token-fixture");
+    const result = await running;
+    assert.equal(result.ok, false, change);
+    assert.equal(result.cancelled, true, change);
+    assert.equal(fetchImpl.calls.length, 0, change);
+    assert.equal(calls.length, 0, change);
+    assert.equal(result.fileProduced, undefined, change);
+    assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+  }
+});
+
+test("paired auth source is rechecked immediately before dispatch, even after token lookup returned", async () => {
+  const { captureExportAuth } = core;
+  let revision = 1;
+  const source = { getUserId: () => "synthetic-user", getAccessToken: async () => "fixture-token" };
+  const fetchImpl = recordingFetch(() => responseOf({ body: batch() }));
+  const client = createApiClient({
+    baseUrl: "https://example.invalid/", fetchImpl,
+    getExportAuth: async () => {
+      const snapshot = await captureExportAuth(() => ({ source, revision }));
+      revision++;
+      return snapshot;
+    },
+  });
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const result = await runLiveExport({
+    client, itemId: ITEM_ID, marketplace: "ebay", expectedUserId: "synthetic-user", sink, delivery,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(fetchImpl.calls.length, 0);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+});
+
+test("valid guarded export has unchanged wire payload and paired credentials; other paths unchanged", async () => {
+  const { captureExportAuth } = core;
+  const source = {
+    getUserId: () => "synthetic-user",
+    getAccessToken: async () => "paired-token",
+  };
+  let pairedReads = 0;
+  let ordinaryReads = 0;
+  const fetchImpl = recordingFetch(() => responseOf({ body: batch() }));
+  const client = createApiClient({
+    baseUrl: "https://example.invalid/", fetchImpl,
+    getAuth: () => { ordinaryReads++; return { accessToken: "ordinary-token", userId: "ordinary-user" }; },
+    getExportAuth: () => {
+      pairedReads++;
+      return captureExportAuth(() => ({ source, revision: 1 }));
+    },
+  });
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const result = await runLiveExport({
+    client, itemId: ITEM_ID, marketplace: "ebay", expectedUserId: "synthetic-user",
+    sink, delivery, isCurrent: () => true,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(pairedReads, 1);
+  assert.equal(ordinaryReads, 0);
+  assert.equal(fetchImpl.calls.length, 1);
+  assert.equal(headerValue(fetchImpl.calls[0].init.headers, "authorization"), "Bearer paired-token");
+  assert.deepEqual(JSON.parse(fetchImpl.calls[0].init.body), { marketplace: "ebay", item_ids: [ITEM_ID] });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked", "export_delivered"]);
+
+  await client.getUsage(); // different endpoint must use the original resolution path
+  await client.createExport({ marketplace: "ebay", item_ids: [ITEM_ID] }); // unguarded caller unchanged
+  assert.equal(ordinaryReads, 2);
+  assert.equal(pairedReads, 1);
+  assert.equal(headerValue(fetchImpl.calls[1].init.headers, "authorization"), "Bearer ordinary-token");
+  assert.equal(headerValue(fetchImpl.calls[2].init.headers, "authorization"), "Bearer ordinary-token");
+});
+
+test("guarded local-dev export preserves matching no-token credential path", async () => {
+  const source = {
+    getUserId: () => "synthetic-local-user",
+    getAccessToken: async () => null,
+  };
+  const fetchImpl = recordingFetch(() => responseOf({ body: batch() }));
+  const client = createApiClient({
+    baseUrl: "https://example.invalid/", fetchImpl,
+    getExportAuth: () => core.captureExportAuth(() => ({ source, revision: 1 })),
+  });
+  const result = await runLiveExport({
+    client, itemId: ITEM_ID, marketplace: "ebay", expectedUserId: "synthetic-local-user",
+    sink: sinkRecorder().sink, delivery: delivering().delivery,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(headerValue(fetchImpl.calls[0].init.headers, "X-SnapList-User-Id"), "synthetic-local-user");
+  assert.equal(headerValue(fetchImpl.calls[0].init.headers, "authorization"), undefined);
+});
+
+test("a guarded export without a current configured auth source does not dispatch", async () => {
+  const fetchImpl = recordingFetch(() => responseOf({ body: batch() }));
+  const client = createApiClient({
+    baseUrl: "https://example.invalid/", fetchImpl,
+    getExportAuth: () => core.captureExportAuth(() => ({ source: null, revision: 1 })),
+  });
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const result = await runLiveExport({
+    client, itemId: ITEM_ID, marketplace: "ebay", expectedUserId: "synthetic-user", sink, delivery,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(fetchImpl.calls.length, 0);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+});
+
+test("after fetch was invoked, later invalidation cannot recall it but still prevents delivery", async () => {
+  let active = true;
+  let enteredFetch;
+  let resolveFetch;
+  const started = new Promise(resolve => { enteredFetch = resolve; });
+  const response = new Promise(resolve => { resolveFetch = resolve; });
+  const fetchImpl = recordingFetch(() => { enteredFetch(); return response; });
+  const client = clientWith(fetchImpl);
+  const { events, sink } = sinkRecorder();
+  const { delivery, calls } = delivering();
+  const running = runLiveExport({
+    client, itemId: ITEM_ID, marketplace: "ebay", expectedUserId: CREDS.userId, sink, delivery,
+    isCurrent: () => active,
+  });
+  await started;
+  active = false;
+  resolveFetch(responseOf({ body: batch() }));
+  const result = await running;
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(fetchImpl.calls.length, 1);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events.map(e => e.event), ["export_clicked"]);
+});

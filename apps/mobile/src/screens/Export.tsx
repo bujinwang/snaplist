@@ -209,6 +209,7 @@ export function ExportScreen(): JSX.Element {
       sink,
       delivery,
       isCurrent: () => isLeaseCurrent(lease),
+      expectedUserId: requestUserRef.current,
     });
     if (!isLeaseCurrent(lease)) return;
     if (!result.ok) {
