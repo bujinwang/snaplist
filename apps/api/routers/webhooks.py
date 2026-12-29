@@ -1,28 +1,9 @@
-"""Stripe webhook receiver (E8-T2).
+"""Stripe webhook verification boundary (E8-T2).
 
-Real signature verification, idempotent dispatch, and plan/quota updates — no fakes.
-
-Why we verify signatures by hand
-----------------------------------
-Stripe signs webhooks as ``Stripe-Signature: t=<ts>,v1=<hmac_sha256(secret, "<ts>.<payload>")>``.
-We verify that with `hmac` + `hashlib` and a constant-time compare. That is byte-for-byte the
-algorithm `stripe.Webhook.construct_event` runs; implementing it here keeps the API free of a
-third-party Stripe SDK (the repo's policy: see `apps/api/auth.py`, which hand-rolls JWT
-verification for the same reason). **No network call is ever made** — verifying a signature is
-pure local crypto, so this is honest without a live Stripe account.
-
-What the route guarantees
---------------------------
-* Unauthenticated (Stripe has no seller JWT), exactly like the upstream Stripe call.
-* With `STRIPE_WEBHOOK_SECRET` absent it returns **503** and records the block in
-  `apps/api/BLOCKED.md`. It never pretends to succeed and never upgrades a plan.
-* With the secret present, a missing/forged/bad signature returns **400** — an unverified
-  webhook is never treated as verified (that is the free-Pro exploit).
-* Idempotent: a previously processed `event.id` is a no-op, so Stripe's retries cannot
-  double-apply a grant.
-* `checkout.session.completed`, `invoice.paid` → upgrade the plan; `customer.subscription.deleted`
-  → downgrade to free. The plan is the single source of the quota ceiling, so this *is* the
-  quota update.
+The raw-body HMAC and timestamp are verified before inspecting event mode.
+Signed events are deliberately not acknowledged or persisted as processed:
+PR79 has no authoritative session/subscription/account/price binding or
+ordering ledger. Until reviewed, no signed event may grant/downgrade access.
 """
 
 from __future__ import annotations
@@ -32,13 +13,15 @@ import hmac
 import json
 import time
 from pathlib import Path
-from uuid import UUID
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from apps.api import errors, web
-from apps.api.schemas import ErrorResponse, PlanTier
+from apps.api.auth import AuthMode, resolve_auth_mode
+from apps.api.billing_db import BILLING_ACTIVATION_BLOCKED, schema_ready
+from apps.api.schemas import ErrorResponse
+from apps.api.stripe_prices import live_mode
 
 router = APIRouter(prefix="/v1", tags=["billing"])
 
@@ -114,64 +97,6 @@ def construct_event(secret: str, header: str | None, payload: bytes) -> dict[str
     return event
 
 
-def _metadata(obj: dict[str, object]) -> dict[str, object]:
-    meta = obj.get("metadata")
-    return meta if isinstance(meta, dict) else {}
-
-
-def _maybe_uuid(value: object) -> UUID | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        return UUID(value)
-    except (ValueError, TypeError):
-        return None
-
-
-def _billing_metadata(event_type: str, obj: dict[str, object]) -> dict[str, object]:
-    if event_type == "invoice.paid":
-        # Stripe snapshots subscription metadata on each invoice. Older API versions
-        # put subscription_details at the root instead of under parent.
-        parent = obj.get("parent")
-        details = (parent if isinstance(parent, dict) else obj).get("subscription_details")
-        if isinstance(details, dict) and _metadata(details):
-            return _metadata(details)
-    return _metadata(obj)
-
-
-def _resolve_user_id(
-    event_type: str, obj: dict[str, object], metadata: dict[str, object]
-) -> UUID | None:
-    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
-        user_id = _maybe_uuid(obj.get("client_reference_id"))
-        if user_id is not None:
-            return user_id
-    user_id = _maybe_uuid(metadata.get("user_id"))
-    if user_id is not None:
-        return user_id
-    customer = obj.get("customer")
-    if isinstance(customer, dict):
-        return _maybe_uuid(_metadata(customer).get("user_id"))
-    return None
-
-
-def _resolve_plan(
-    event_type: str, obj: dict[str, object], metadata: dict[str, object]
-) -> PlanTier | None:
-    if event_type == "customer.subscription.deleted":
-        return PlanTier.FREE
-    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
-        if obj.get("mode") != "subscription" or obj.get("payment_status") != "paid":
-            return None
-    elif event_type == "customer.subscription.updated":
-        if obj.get("status") != "active":
-            return None
-    elif event_type != "invoice.paid":
-        return None
-    plan = metadata.get("plan")
-    return PlanTier(plan) if plan in ("starter", "pro") else None
-
-
 def ensure_blocked_md() -> None:
     """Idempotently record that real E8 webhook acceptance is blocked on Stripe keys.
 
@@ -208,15 +133,10 @@ sandbox setup and checkout acceptance.
 @router.post(
     "/webhooks/stripe",
     responses={400: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
-    summary="Receive a verified Stripe webhook and update the user's plan/quota",
+    summary="Verify a Stripe webhook; subscription dispatch blocked pending safety review",
 )
 async def stripe_webhook(request: Request) -> JSONResponse:
-    """Deliberately *not* behind `current_caller`: Stripe has no seller JWT.
-
-    Order of checks: configured? -> verify signature -> idempotency -> dispatch. A verified event
-    with no attributable user, or with no resolvable plan, is answered 200 (so Stripe stops
-    retrying) but makes **no** grant.
-    """
+    """Authenticate Stripe delivery; never grant a plan or claim a receipt yet."""
     settings = web.settings_of(request)
     secret = settings.stripe_webhook_secret
     if not secret:
@@ -239,24 +159,26 @@ async def stripe_webhook(request: Request) -> JSONResponse:
             details={"reason": "webhook_signature_invalid"},
         ) from exc
 
-    event_id = str(event["id"])
-    event_type = str(event["type"])
-    data = event.get("data")
-    obj = data.get("object") if isinstance(data, dict) else {}
-    if not isinstance(obj, dict):
-        obj = {}
+    # A signed sandbox event must never change a live seller. Only the explicit
+    # local development mode supports offline webhook fixtures without a key.
+    live = False
+    if settings.stripe_secret:
+        live = live_mode(settings)
+        if event.get("livemode") is not live:
+            raise errors.bad_request("Stripe event mode does not match this deployment.")
+    elif (
+        "env" not in settings.model_fields_set
+        or resolve_auth_mode(settings) != AuthMode.LOCAL_DEV
+        or event.get("livemode") is not False
+    ):
+        raise errors.unavailable("Configure the Stripe key to verify the webhook mode.")
 
-    metadata = _billing_metadata(event_type, obj)
-    user_id = _resolve_user_id(event_type, obj, metadata)
-    plan = _resolve_plan(event_type, obj, metadata)
     repository = web.repository_of(request)
-    with repository.transaction():
-        if not repository.claim_stripe_event(event_id):
-            return JSONResponse(content={"received": True, "replayed": True})
-        if user_id is None:
-            return JSONResponse(content={"received": True, "unattributed": True})
-        if plan is None:
-            return JSONResponse(content={"received": True, "no_plan": True})
-        repository.set_plan(user_id, plan)
-        repository.assign_paywall_variant(user_id)
-    return JSONResponse(content={"received": True, "plan": plan.value})
+    if not schema_ready(repository, live=live):
+        raise errors.unavailable("The billing database is not ready to record payments.")
+
+    # A verified signature authenticates the sender, not the association
+    # of this event with our seller, subscribed price or current subscription.
+    # Do not consume the receipt or return 2xx: Stripe may retry after a
+    # reviewed persistent binding/ordering ledger is implemented.
+    raise errors.unavailable(BILLING_ACTIVATION_BLOCKED)
