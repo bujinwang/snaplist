@@ -6,8 +6,8 @@ with RLS on every table:
 `profiles`, `items`, `assets`, `jobs`, `usage_events`, `subscriptions`, `model_refs`,
 `api_keys`
 
-For an existing Supabase database through `0004`, see the
-[billing upgrade procedure](../../docs/RUNBOOK.md#prepare-postgresql).
+Billing activation is held; do not upgrade an existing or hosted database as part of
+this work. See the [isolated schema verification](../../docs/RUNBOOK.md#prepare-postgresql).
 `0005` creates the webhook receipt ledger. `0006` protects `profiles.plan` from
 seller updates while retaining ordinary profile edits for authenticated sellers who
 previously had table-wide update access. The scripts under `verify/` are local only.

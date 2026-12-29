@@ -43,7 +43,7 @@ def _checkout_price(settings: Settings, body: CheckoutRequest) -> str:
     "/checkout",
     response_model=CheckoutResponse,
     responses={code: {"model": ErrorResponse} for code in (409, 501, 503)},
-    summary="Create a hosted Stripe subscription checkout session",
+    summary="Hosted Stripe subscription Checkout (activation held)",
 )
 def create_checkout(
     body: CheckoutRequest,

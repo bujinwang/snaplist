@@ -334,8 +334,9 @@
             <!--
               PLACEHOLDER, not a live checkout. A real subscribe button calls
               POST /v1/checkout with {"plan":"starter","success_url","cancel_url"} and redirects to
-              the returned checkout_url (E8-T1). That route answers 501 until Stripe is configured,
-              so this links to the in-app plan screen instead of inventing a session URL.
+              the returned checkout_url (E8-T1), only after the billing activation hold is lifted.
+              That route refuses creation even with configuration, so this links to the in-app
+              plan screen instead of inventing a session URL.
             -->
             <a class="btn btn-primary" href="https://app.snaplist.example/pricing?plan=starter"
               >Choose Starter <span class="pill">launch placeholder</span></a>
