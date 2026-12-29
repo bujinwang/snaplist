@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Test-only connected browser slice through the real API and shared mapper.
 
-No production config, photos, camera, provider, external network, actual auth,
-or OS clipboard. A disposable scratch Expo build starts on Review with two
-synthetic completed local drafts, whose validated attributes came from the
-actual fixture API. The browser itself performs the edit and export requests.
+No production config, real photos, camera, provider, external network, actual
+auth, or OS delivery. A test-only browser form uploads a generated JPEG through
+the actual fixture API and triggers its local worker. The disposable scratch
+Expo Review then edits and exports that exact synthetic item.
 """
 
 from __future__ import annotations
