@@ -12,6 +12,7 @@ import csv
 import io
 import json
 import os
+import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -115,12 +116,24 @@ def check(browser, base, width, height, screenshot_dir):
         ]
 
     def click_tab(text):
-        page.get_by_text(text, exact=True).first.click()
+        nav = page.get_by_role("button", name=re.compile(rf"^Open {re.escape(text)} screen"))
+        nav.focus()
+        page.keyboard.press("Enter")
+        page.get_by_role("button", name=f"Open {text} screen (current)", exact=True).wait_for()
+
+    def item_radio(index):
+        return page.get_by_role("radio", name=re.compile(rf"^Select item {index}: "))
+
+    def assert_demo_count(used):
+        page.get_by_text(
+            f"Local demo exports: {used} of 3 used. Simulation only.", exact=True
+        ).wait_for()
 
     def capture():
         previous = len(drafts())
-        # First exact Capture is shell navigation, last is the shutter.
-        page.get_by_text("Capture", exact=True).last.click()
+        shutter = page.get_by_role("button", name="Capture sample item", exact=True)
+        shutter.focus()
+        page.keyboard.press("Enter")
         page.wait_for_function(
             """previous => {
           const items = JSON.parse(localStorage.getItem('snaplist.drafts.v1') || '[]');
@@ -143,13 +156,8 @@ def check(browser, base, width, height, screenshot_dir):
         page.get_by_text("mock · anon · Free", exact=True).wait_for()
         page.get_by_text("Web mock mode: Capture adds a sample item only.", exact=False).wait_for()
         assert drafts() == [], "Profile must be fresh and synthetic"
-        capture_controls = page.get_by_text("Capture", exact=True)
-        nav_semantic = capture_controls.first.get_attribute(
-            "role"
-        ) == "button" or capture_controls.first.evaluate("e => e.tagName === 'BUTTON'")
-        shutter_semantic = capture_controls.last.get_attribute(
-            "role"
-        ) == "button" or capture_controls.last.evaluate("e => e.tagName === 'BUTTON'")
+        page.get_by_role("button", name="Open Capture screen (current)", exact=True).wait_for()
+        page.get_by_role("button", name="Capture sample item", exact=True).wait_for()
         # Capture uses actual built-in mock flow. Failed simulations are allowed:
         # they are deterministic per randomly generated local item ID, so a
         # bounded retry captures new fictional items, not a real photo.
@@ -177,12 +185,31 @@ def check(browser, base, width, height, screenshot_dir):
         page.get_by_text("Choose the item you want to export.", exact=True).wait_for()
         assert page.get_by_role("button", name="Simulate CSV export").is_disabled()
         page.get_by_text("Demo preview only.", exact=False).wait_for()
+        assert_demo_count(0)
+        item_group = page.get_by_role("radiogroup", name="Item to export")
+        assert item_group.get_by_role("radio").count() == 3
+        assert item_group.get_by_role("radio", checked=True).count() == 0
+        assert item_radio(1).get_attribute("tabindex") == "0"
+        assert item_radio(2).get_attribute("tabindex") == "-1"
         click_tab("Review")
         review_buttons = page.get_by_role("button", name="Export the item you are reviewing")
         assert review_buttons.count() == 3
-        assert page.get_by_text("Original", exact=True).count() == 3
-        assert page.get_by_text("Prettified", exact=True).count() == 3
-        placeholder_label = page.get_by_text("placeholder", exact=False).count()
+        assert page.get_by_text("Original placeholder", exact=True).count() == 3
+        assert page.get_by_text("Prettified placeholder", exact=True).count() == 3
+        assert (
+            page.get_by_role("img", name="Original image placeholder, color swatch only").count()
+            == 3
+        )
+        assert (
+            page.get_by_role("img", name="Prettified image placeholder, color swatch only").count()
+            == 3
+        )
+        assert (
+            page.get_by_text(
+                "Demo color swatches only. No photo or generated image is shown.", exact=True
+            ).count()
+            == 3
+        )
         original_ready = ready(drafts())
         target = original_ready[1]  # deliberately not item 1
         review_buttons.nth(1).click()  # genuine UI navigation, not state injection
@@ -194,9 +221,44 @@ def check(browser, base, width, height, screenshot_dir):
         assert row["Title"] == expected_title
         assert row["Category"] == target["attributes"]["category"]
         assert row["Condition"] == target["attributes"]["condition"]
-        selected_button = page.get_by_role("button", name="Select item 2")
-        aria_selected = selected_button.get_attribute("aria-selected")
-        aria_pressed = selected_button.get_attribute("aria-pressed")
+        assert item_radio(2).get_attribute("aria-checked") == "true"
+        assert item_radio(1).get_attribute("aria-checked") == "false"
+        assert item_radio(3).get_attribute("aria-checked") == "false"
+        assert item_radio(2).get_attribute("tabindex") == "0"
+        assert item_radio(1).get_attribute("tabindex") == "-1"
+        marketplace_group = page.get_by_role("radiogroup", name="Marketplace")
+        ebay = marketplace_group.get_by_role("radio", name="eBay")
+        poshmark = marketplace_group.get_by_role("radio", name="Poshmark")
+        assert ebay.get_attribute("aria-checked") == "true"
+        assert ebay.get_attribute("tabindex") == "0"
+        assert poshmark.get_attribute("tabindex") == "-1"
+        poshmark.focus()
+        page.keyboard.press("Space")
+        assert poshmark.get_attribute("aria-checked") == "true"
+        assert ebay.get_attribute("aria-checked") == "false"
+        ebay.focus()
+        page.keyboard.press("Enter")
+        assert ebay.get_attribute("aria-checked") == "true"
+        assert poshmark.get_attribute("aria-checked") == "false"
+        page.keyboard.press("ArrowRight")
+        assert poshmark.get_attribute("aria-checked") == "true"
+        assert poshmark.evaluate("e => document.activeElement === e")
+        page.keyboard.press("ArrowLeft")
+        assert ebay.get_attribute("aria-checked") == "true"
+        assert ebay.evaluate("e => document.activeElement === e")
+        item_radio(1).focus()
+        page.keyboard.press("Space")
+        assert item_radio(1).get_attribute("aria-checked") == "true"
+        assert item_radio(2).get_attribute("aria-checked") == "false"
+        item_radio(2).focus()
+        page.keyboard.press("Enter")
+        assert item_radio(2).get_attribute("aria-checked") == "true"
+        page.keyboard.press("ArrowRight")
+        assert item_radio(3).get_attribute("aria-checked") == "true"
+        page.keyboard.press("ArrowLeft")
+        assert item_radio(2).get_attribute("aria-checked") == "true"
+        assert item_radio(2).evaluate("e => document.activeElement === e")
+        assert preview_row()["Title"] == expected_title
 
         # Use an actual keyboard action for the already accessible export CTA.
         button = page.get_by_role("button", name="Simulate CSV export")
@@ -204,6 +266,7 @@ def check(browser, base, width, height, screenshot_dir):
         page.keyboard.press("Enter")
         page.get_by_role("button", name="Demo complete. Simulate again").wait_for()
         page.get_by_text("No real file is written in mock mode", exact=False).wait_for()
+        assert_demo_count(1)
         if screenshot_dir:
             page.screenshot(path=str(screenshot_dir / f"mock-export-{width}.png"))
         assert not downloads
@@ -214,28 +277,28 @@ def check(browser, base, width, height, screenshot_dir):
             "document.documentElement.scrollWidth === innerWidth"
         )
 
-        # Existing mock export cap is per screen mount; verify the wall and
-        # separately record that navigating away resets the illustrative cap.
-        for _ in range(2):
+        # Local demo quota persists across screen remount and browser reload.
+        for used in (2, 3):
             page.get_by_role("button", name="Demo complete. Simulate again").click()
             page.get_by_role("button", name="Demo complete. Simulate again").wait_for()
+            assert_demo_count(used)
         page.get_by_role("button", name="Demo complete. Simulate again").click()
         page.get_by_text("You've reached your export limit", exact=True).wait_for()
+        page.get_by_text(
+            "Demo limit only. No payment or subscription is created.", exact=True
+        ).wait_for()
+        assert_demo_count(3)
+        assert page.get_by_role("button", name="Demo complete. Simulate again").count() == 0
         page.get_by_text("Maybe later", exact=True).click()
         click_tab("Drafts")
         page.get_by_text("1 quota-blocked", exact=True).wait_for()
-        # Test remount without reloading: a fourth simulated attempt should
-        # not become available simply because a tab was unmounted.
         click_tab("Export")
-        page.get_by_role("button", name="Select item 2").click()
+        assert_demo_count(3)
+        item_radio(2).click()
         page.get_by_role("button", name="Simulate CSV export").click()
-        page.wait_for_function("""
-          () => document.body.innerText.includes('Demo complete. Simulate again') ||
-            document.body.innerText.includes("You've reached your export limit")
-        """)
-        quota_resets_on_remount = (
-            page.get_by_role("button", name="Demo complete. Simulate again").count() > 0
-        )
+        page.get_by_text("You've reached your export limit", exact=True).wait_for()
+        assert_demo_count(3)
+        assert page.get_by_role("button", name="Demo complete. Simulate again").count() == 0
         assert page.evaluate(
             "window.__offlineQA.clipboardCalls === 0 && window.__offlineQA.shareCalls === 0"
         )
@@ -251,6 +314,17 @@ def check(browser, base, width, height, screenshot_dir):
         page.get_by_text("1 quota-blocked", exact=True).wait_for()
         assert {i["item_id"] for i in drafts()} == {i["item_id"] for i in before}
         assert len(ready(drafts())) == 3
+        click_tab("Export")
+        assert_demo_count(3)
+        item_radio(2).click()
+        page.get_by_role("button", name="Simulate CSV export").click()
+        page.get_by_text("You've reached your export limit", exact=True).wait_for()
+        assert_demo_count(3)
+        assert page.get_by_role("button", name="Demo complete. Simulate again").count() == 0
+        assert page.evaluate(
+            "window.__offlineQA.clipboardCalls === 0 && window.__offlineQA.shareCalls === 0"
+        )
+        assert not downloads
 
         second_camera_activity = page.evaluate(
             "({camera: window.__offlineQA.cameraCalls, worker: window.__offlineQA.workerCalls})"
@@ -275,29 +349,16 @@ def check(browser, base, width, height, screenshot_dir):
                 "Explicit web mock mode loaded the live camera chunk, evaluated a worker "
                 "or requested camera access."
             )
-        if not nav_semantic or not shutter_semantic:
-            gaps.append(
-                "Capture and shell navigation have no button role in the web accessibility tree."
-            )
-        if aria_selected != "true" and aria_pressed != "true":
-            gaps.append(
-                "Selected export item has visual selection but no aria-selected/aria-pressed state."
-            )
-        if placeholder_label == 0:
-            gaps.append(
-                "Review's Original/Prettified color swatches lack an explicit placeholder label."
-            )
         if not no_horizontal_overflow:
             gaps.append("Page has horizontal overflow at this viewport.")
-        if quota_resets_on_remount:
-            gaps.append(
-                "Illustrative export quota resets on route remount; "
-                "not actual billing/usage validation."
-            )
         return {
             "viewport": width,
             "mock_journey": "PASS",
             "draft_persistence": "PASS",
+            "keyboard_navigation_and_export": "PASS",
+            "selected_radio_states": "PASS",
+            "placeholder_labels": "PASS",
+            "persistent_demo_cap": "PASS",
             "gaps": gaps,
             "app_outbound_blocked": outbound,
             "blocked_worker_errors": len(known_errors),

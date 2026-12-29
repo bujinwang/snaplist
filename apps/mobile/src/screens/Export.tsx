@@ -28,6 +28,7 @@
 import React, { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Pressable,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -36,6 +37,8 @@ import {
 
 import { useAuth } from "../auth/AuthProvider";
 import { useDrafts } from "../offline/DraftsProvider";
+import { MOCK_EXPORT_LIMIT } from "../offline/mockExportUsage";
+import { radioKeyboard, type RadioKeyboardEvent } from "../lib/radioKeyboard";
 import type { ExportLease } from "../lib/exportRequest";
 import { useNav } from "../navigation/NavContext";
 import type { DraftItem } from "../lib/types";
@@ -77,8 +80,6 @@ const MARKETPLACES: ReadonlyArray<{
   },
 ];
 
-const MOCK_EXPORT_LIMIT = 3;
-
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -108,7 +109,6 @@ export function ExportScreen(): JSX.Element {
   const marketplaceRef = useRef<MarketplaceId>("ebay");
   const [copied, setCopied] = useState(false);
   const [showLimitWall, setShowLimitWall] = useState(false);
-  const [exportCount, setExportCount] = useState(0);
   const coordinator = nav.exportRequests;
   const busy = useSyncExternalStore(coordinator.subscribe, coordinator.busy, coordinator.busy);
   const leaseRef = useRef<ExportLease | null>(null);
@@ -254,16 +254,20 @@ export function ExportScreen(): JSX.Element {
     lease: ExportLease,
   ): Promise<void> => {
     if (!isLeaseCurrent(lease)) return;
-    if (!drafts.isPro && exportCount >= MOCK_EXPORT_LIMIT) {
-      // Publish the mock cap as data instead of hardcoding it in the wall copy.
-      setQuotaWallInfo({
-        plan: "free",
-        limit: MOCK_EXPORT_LIMIT,
-        used: exportCount,
-        remaining: 0,
-      });
+    const showMockLimit = (used: number): void => {
+      setQuotaWallInfo({ plan: "free", limit: MOCK_EXPORT_LIMIT, used, remaining: 0 });
       setShowLimitWall(true);
-      return;
+    };
+    const usage = drafts.getMockExportUsage();
+    if (!drafts.isPro) {
+      if (usage?.status !== "ready") {
+        setLiveFailure("Local demo usage is unavailable. No simulation was recorded.");
+        return;
+      }
+      if (usage.used >= MOCK_EXPORT_LIMIT) {
+        showMockLimit(usage.used);
+        return;
+      }
     }
     const start = Date.now();
     const preview = buildCsvPreview([item], market);
@@ -276,8 +280,18 @@ export function ExportScreen(): JSX.Element {
       export_latency_ms: exportLatency,
     });
 
-    await delay(300); // simulate writing/downloading the file
+    await delay(300); // simulate producing a file
     if (!isLeaseCurrent(lease)) return;
+    const recorded = await drafts.recordMockExport();
+    if (!isLeaseCurrent(lease)) return;
+    if (recorded === "limit") {
+      showMockLimit(MOCK_EXPORT_LIMIT);
+      return;
+    }
+    if (recorded !== "recorded") {
+      setLiveFailure("Local demo usage could not be saved. No simulated success was recorded.");
+      return;
+    }
     const bytes = csvBytes(preview);
     track("export_delivered", {
       item_id: eventItemId(item),
@@ -288,7 +302,6 @@ export function ExportScreen(): JSX.Element {
     });
 
     setCopied(true);
-    setExportCount((c) => c + 1);
   };
 
   const clearOutcome = (): void => {
@@ -332,12 +345,31 @@ export function ExportScreen(): JSX.Element {
     }
   };
 
-  const canExport = !busy && selectedItem !== null;
+  const demoUsageReady = hasApi || drafts.isPro || drafts.mockExportUsage?.status === "ready";
+  const canExport = !busy && selectedItem !== null && demoUsageReady;
   const missingRequestedItem = nav.exportItemId !== null && selectedItem === null;
+  const chooseMarketplace = (id: MarketplaceId): void => {
+    if (coordinator.busy()) return;
+    marketplaceRef.current = id;
+    setMarketplace(id);
+    clearOutcome();
+  };
+  const chooseItem = (itemId: string): void => {
+    if (coordinator.busy()) return;
+    nav.navigate("export", itemId);
+    clearOutcome();
+  };
 
   return (
     <View style={styles.body}>
       <Text style={styles.h}>Export</Text>
+      {!hasApi && <Text style={styles.note} accessibilityLiveRegion="polite">{drafts.isPro
+        ? "Demo Pro session — unlimited simulation only. No paid subscription."
+        : drafts.mockExportUsage?.status === "ready"
+          ? `Local demo exports: ${drafts.mockExportUsage.used} of ${MOCK_EXPORT_LIMIT} used. Simulation only.`
+          : drafts.mockExportUsage?.status === "loading"
+            ? "Loading local demo usage…"
+            : "Local demo usage unavailable. Simulated export is disabled until storage is available."}</Text>}
       {busy && <Text style={styles.note} accessibilityLiveRegion="polite">An export is finishing. Wait before starting another, even if you left and returned. A server request or OS share already started cannot be recalled.</Text>}
 
       {visibleOutcome && showLimitWall ? (
@@ -359,7 +391,7 @@ export function ExportScreen(): JSX.Element {
         <ScrollView style={styles.scroll}>
           {/* Marketplace picker */}
           <Text style={styles.sectionTitle}>Marketplace</Text>
-          <View style={styles.optionRow}>
+          <View style={styles.optionRow} accessibilityRole="radiogroup" accessibilityLabel="Marketplace">
             {MARKETPLACES.map((m) => (
               <Pressable
                 key={m.id}
@@ -368,15 +400,18 @@ export function ExportScreen(): JSX.Element {
                   marketplace === m.id && styles.optSelected,
                   pressed && styles.pressed,
                 ]}
-                accessibilityRole="button"
-                accessibilityState={{ selected: marketplace === m.id, disabled: busy }}
+                accessibilityRole="radio"
+                accessibilityLabel={m.label}
+                accessibilityState={{ checked: marketplace === m.id, disabled: busy }}
+                aria-checked={marketplace === m.id}
+                aria-disabled={busy}
                 disabled={busy}
-                onPress={() => {
-                  if (coordinator.busy()) return;
-                  marketplaceRef.current = m.id;
-                  setMarketplace(m.id);
-                  clearOutcome();
-                }}
+                {...(Platform.OS === "web" ? {
+                  tabIndex: busy || marketplace !== m.id ? -1 : 0,
+                  onKeyDown: (event: RadioKeyboardEvent) =>
+                    radioKeyboard(event, coordinator.busy(), () => chooseMarketplace(m.id)),
+                } : {})}
+                onPress={() => chooseMarketplace(m.id)}
               >
                 <Text
                   style={
@@ -392,7 +427,7 @@ export function ExportScreen(): JSX.Element {
 
           {/* Item selector */}
           <Text style={styles.sectionTitle}>Item</Text>
-          <View style={styles.optionRow}>
+          <View style={styles.optionRow} accessibilityRole="radiogroup" accessibilityLabel="Item to export">
             {reviewable.map((it, idx) => (
               <Pressable
                 key={it.item_id}
@@ -401,15 +436,18 @@ export function ExportScreen(): JSX.Element {
                   selectedItem?.item_id === it.item_id && styles.optSelected,
                   pressed && styles.pressed,
                 ]}
-                accessibilityRole="button"
-                accessibilityLabel={`Select item ${idx + 1}`}
-                accessibilityState={{ selected: selectedItem?.item_id === it.item_id, disabled: busy }}
+                accessibilityRole="radio"
+                accessibilityLabel={`Select item ${idx + 1}: ${it.attributes?.colors[0] ?? "unknown color"} ${it.attributes?.category ?? "garment"}`}
+                accessibilityState={{ checked: selectedItem?.item_id === it.item_id, disabled: busy }}
+                aria-checked={selectedItem?.item_id === it.item_id}
+                aria-disabled={busy}
                 disabled={busy}
-                onPress={() => {
-                  if (coordinator.busy()) return;
-                  nav.navigate("export", it.item_id);
-                  clearOutcome();
-                }}
+                {...(Platform.OS === "web" ? {
+                  tabIndex: busy || (selectedItem ? selectedItem.item_id !== it.item_id : idx !== 0) ? -1 : 0,
+                  onKeyDown: (event: RadioKeyboardEvent) =>
+                    radioKeyboard(event, coordinator.busy(), () => chooseItem(it.item_id)),
+                } : {})}
+                onPress={() => chooseItem(it.item_id)}
               >
                 <Text
                   style={

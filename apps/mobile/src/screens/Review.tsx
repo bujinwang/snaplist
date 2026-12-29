@@ -254,17 +254,25 @@ function ReviewItem(props: { item: DraftItem }): JSX.Element {
       <View style={styles.images}>
         <View style={styles.imageCol}>
           <View
+            accessibilityRole="image"
+            accessibilityLabel="Original image placeholder, color swatch only"
             style={[styles.imageBox, { backgroundColor: item.originalColor }]}
           />
-          <Text style={styles.imageLabel}>Original</Text>
+          <Text style={styles.imageLabel}>Original placeholder</Text>
         </View>
         <View style={styles.imageCol}>
           <View
+            accessibilityRole="image"
+            accessibilityLabel="Prettified image placeholder, color swatch only"
             style={[styles.imageBox, { backgroundColor: item.prettifiedColor }]}
           />
-          <Text style={styles.imageLabel}>Prettified</Text>
+          <Text style={styles.imageLabel}>Prettified placeholder</Text>
         </View>
       </View>
+
+      <Text style={styles.placeholderNote}>{hasApi
+        ? "Image previews are unavailable here. These color swatches are not your photo or a processed image."
+        : "Demo color swatches only. No photo or generated image is shown."}</Text>
 
       {/* Decision buttons */}
       <View style={styles.decisions}>
@@ -528,6 +536,12 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1,
     borderColor: "#D8D6D1",
+  },
+  placeholderNote: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: "#525252",
+    marginBottom: 8,
   },
   imageLabel: {
     marginTop: 4,

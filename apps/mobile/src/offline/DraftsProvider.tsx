@@ -25,6 +25,8 @@ import React, {
 } from "react";
 
 import { AppState } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { createMockExportCounter, type MockExportUsage, type MockExportRecordResult } from "./mockExportUsage";
 
 import {
   createDraftItem,
@@ -90,6 +92,10 @@ interface DraftsState {
   getCurrentItems: () => readonly DraftItem[];
   subscribeItemChanges: (listener: () => void) => () => void;
   isPro: boolean;
+  /** Install-local illustrative export count, never actual entitlement. Null in live mode. */
+  mockExportUsage: MockExportUsage | null;
+  getMockExportUsage: () => MockExportUsage | null;
+  recordMockExport: () => Promise<MockExportRecordResult>;
   online: boolean;
   /**
    * The caller's own plan and ceiling, read from `GET /v1/usage` (live) or the mock limit.
@@ -148,6 +154,24 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
   const auth = useAuth();
   const [items, setItemsState] = useState<DraftItem[]>([]);
   const [isPro, setIsPro] = useState(false);
+  const [mockExportCounter] = useState(() => hasApi ? null : createMockExportCounter(AsyncStorage));
+  const [mockExportUsage, setMockExportUsage] = useState<MockExportUsage | null>(
+    () => mockExportCounter?.snapshot() ?? null,
+  );
+  useEffect(() => {
+    if (!mockExportCounter) return;
+    const unsubscribe = mockExportCounter.subscribe(() => setMockExportUsage(mockExportCounter.snapshot()));
+    setMockExportUsage(mockExportCounter.snapshot());
+    void mockExportCounter.load();
+    return unsubscribe;
+  }, [mockExportCounter]);
+  const getMockExportUsage = useCallback(() => mockExportCounter?.snapshot() ?? null, [mockExportCounter]);
+  const recordMockExport = useCallback(async (): Promise<MockExportRecordResult> => {
+    if (hasApi || !mockExportCounter) return "unavailable";
+    // A mock upgrade is a session-only illustration, never a real paid plan.
+    // It does not mutate the persisted free demo counter.
+    return isPro ? "recorded" : mockExportCounter.record();
+  }, [isPro, mockExportCounter]);
   const [quota, setQuota] = useState<QuotaInfo | null>(() =>
     hasApi
       ? null
@@ -864,6 +888,9 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
     getCurrentItems,
     subscribeItemChanges,
     isPro,
+    mockExportUsage,
+    getMockExportUsage,
+    recordMockExport,
     online,
     quota,
     refreshUsage,

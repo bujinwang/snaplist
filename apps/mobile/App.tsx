@@ -53,13 +53,16 @@ function Header(): JSX.Element {
         {ROUTES.map((item) => {
           const active = nav.route === item.route;
           return (
-            <Text
+            <Pressable
               key={item.route}
-              style={active ? styles.navActive : styles.navItem}
+              accessibilityRole="button"
+              accessibilityLabel={`Open ${item.label} screen${active ? " (current)" : ""}`}
+              accessibilityState={{ selected: active }}
               onPress={() => nav.navigate(item.route)}
+              style={({ pressed }) => [styles.navButton, pressed && styles.pressed]}
             >
-              {item.label}
-            </Text>
+              <Text style={active ? styles.navActive : styles.navItem}>{item.label}</Text>
+            </Pressable>
           );
         })}
       </View>
@@ -176,7 +179,11 @@ const styles = StyleSheet.create({
     marginTop: 10,
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 16,
+    gap: 12,
+  },
+  navButton: {
+    minHeight: 44,
+    justifyContent: "center",
   },
   navItem: {
     fontSize: 14,
