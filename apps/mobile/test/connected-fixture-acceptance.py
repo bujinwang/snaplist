@@ -58,6 +58,8 @@ class FixtureFiles(SimpleHTTPRequestHandler):
         if path == "/__fixture/verification":
             with self.server.lock:
                 self.json_response(200, self.server.verification())
+        elif path == "/__fixture/generated.jpg":
+            self.send_bytes(200, "image/jpeg", self.server.generated)
         elif path.startswith("/v1/"):
             self.handle_api()
         else:
@@ -69,14 +71,24 @@ class FixtureFiles(SimpleHTTPRequestHandler):
     def do_POST(self):
         self.handle_api()
 
+    def do_PUT(self):
+        self.handle_api()
+
     def handle_api(self):
         path = urlsplit(self.path).path
-        allowed = self.server.allowed
-        if (self.command, path) not in allowed or urlsplit(self.path).query:
+        query = urlsplit(self.path).query
+        exact_upload = (
+            self.command == "PUT"
+            and self.path == self.server.upload_path
+            and self.server.upload_path is not None
+        )
+        if not exact_upload and ((self.command, path) not in self.server.allowed or query):
             self.server.blocked.append((self.command, path))
             self.json_response(403, {"error": "Fixture bridge route not allowed"})
             return
-        if self.headers.get("x-snaplist-user-id") != str(USER) or self.headers.get("Authorization"):
+        if (
+            not exact_upload and self.headers.get("x-snaplist-user-id") != str(USER)
+        ) or self.headers.get("Authorization"):
             self.server.blocked.append((self.command, path))
             self.json_response(403, {"error": "Only synthetic local fixture identity is allowed"})
             return
@@ -91,16 +103,74 @@ class FixtureFiles(SimpleHTTPRequestHandler):
             if key in self.headers
         }
         with self.server.lock:
+            # A single generated image, no arbitrary upload/target, no arbitrary job start.
+            if exact_upload:
+                if body != self.server.generated or self.server.uploaded:
+                    self.server.blocked.append((self.command, path))
+                    self.json_response(403, {"error": "Only one exact generated JPEG is allowed"})
+                    return
+                if not self.server.queued_seen:
+                    self.json_response(409, {"error": "Observe queued state before upload"})
+                    return
+                request = {"sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
+            else:
+                request = json.loads(body) if body else None
+            if path == "/v1/items" and self.command == "POST":
+                if self.server.created is not None or request != {
+                    "filename": "generated-fixture.jpg"
+                }:
+                    self.server.blocked.append((self.command, path))
+                    self.json_response(
+                        403, {"error": "Only one generated fixture intake is allowed"}
+                    )
+                    return
+            if path == "/__fixture/process":
+                if (
+                    not self.server.uploaded
+                    or self.server.processed
+                    or request
+                    != {
+                        "item_id": self.server.created["item_id"],
+                        "job_id": self.server.created["job_id"],
+                    }
+                ):
+                    self.json_response(409, {"error": "Exact uploaded fixture required"})
+                    return
+                self.server.process()
+                self.server.processed = True
+                self.server.calls.append(
+                    {
+                        "method": "POST",
+                        "path": path,
+                        "status": 200,
+                        "request": request,
+                        "response": {"processed": True},
+                    }
+                )
+                self.json_response(200, {"processed": True})
+                return
             response = self.server.client.request(
-                self.command, path, headers=headers, content=body or None
+                self.command, self.path, headers=headers, content=body or None
             )
+            if path == "/v1/items" and self.command == "POST" and response.status_code == 202:
+                self.server.register_created(response.json())
+            if exact_upload and response.status_code == 201:
+                self.server.uploaded = True
+            is_job = (
+                self.server.created is not None
+                and path == f"/v1/jobs/{self.server.created['job_id']}"
+            )
+            if is_job and response.status_code == 200 and response.json()["state"] == "queued":
+                self.server.queued_seen = True
             self.server.calls.append(
                 {
                     "method": self.command,
                     "path": path,
                     "status": response.status_code,
-                    "request": json.loads(body) if body else None,
-                    "response": response.json() if path == "/v1/exports" else None,
+                    "request": request,
+                    "response": response.json()
+                    if path in ("/v1/exports", "/v1/items") or is_job
+                    else None,
                 }
             )
         self.send_bytes(
@@ -160,7 +230,7 @@ def backend(args):
 
     intake = []
 
-    def prepared(client, owner, label, color, condition):
+    def make_image(label, color):
         # A schematic generated tee, not a photograph or model benchmark.
         image = Image.new("RGB", (256, 320), "white")
         draw = ImageDraw.Draw(image)
@@ -183,8 +253,10 @@ def backend(args):
         draw.text((87, 97), label, fill="black")
         jpeg = io.BytesIO()
         image.save(jpeg, format="JPEG", quality=90)
-        generated = jpeg.getvalue()
-        digest = hashlib.sha256(generated).hexdigest()
+        return jpeg.getvalue()
+
+    def prepared(client, owner, label, color, condition):
+        generated = make_image(label, color)
 
         headers = {"x-snaplist-user-id": str(owner)}
         created = client.post(
@@ -198,6 +270,25 @@ def backend(args):
         assert queued.status_code == 200 and queued.json()["state"] == "queued"
         assert queued.json()["item_id"] == str(item_id)
         assert repository.get_item(item_id, user_id=owner).path_for("source") is None
+
+        signed = urlsplit(ids["upload_url"])
+        upload_path = signed.path + "?" + signed.query
+        uploaded = client.put(
+            upload_path, content=generated, headers={"content-type": "image/jpeg"}
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        return complete(client, owner, label, color, condition, generated, ids)
+
+    def complete(client, owner, label, color, condition, generated, ids):
+        digest = hashlib.sha256(generated).hexdigest()
+        headers = {"x-snaplist-user-id": str(owner)}
+        item_id, job_id = UUID(ids["item_id"]), UUID(ids["job_id"])
+        job_path = f"/v1/jobs/{job_id}"
+        queued = client.get(job_path, headers=headers)
+        assert queued.status_code == 200 and queued.json()["state"] == "queued"
+        source = repository.get_item(item_id, user_id=owner)
+        assert source and source.path_for("source")
+        assert storage.read(source.path_for("source")) == generated
 
         class FixtureExtractor(FakeExtractor):
             def extract(self, photo):
@@ -217,22 +308,10 @@ def backend(args):
                 return ItemAttributes.model_validate(attrs)
 
         fake = FixtureExtractor()
-        # The worker cannot claim the job until actual upload records a source.
         original_segment = pipeline.segment
         pipeline.segment = lambda photo, *_a, **_kw: full_frame_segment(photo)
         try:
             worker = worker_for(repository, storage, extractor=fake)
-            assert worker.run_pending() == 0 and fake.calls == 0
-            signed = urlsplit(ids["upload_url"])
-            upload_path = signed.path + "?" + signed.query
-            uploaded = client.put(
-                upload_path, content=generated, headers={"content-type": "image/jpeg"}
-            )
-            assert uploaded.status_code == 201, uploaded.text
-            source = repository.get_item(item_id, user_id=owner)
-            assert source is not None and source.path_for("source")
-            assert storage.read(source.path_for("source")) == generated
-            assert client.get(job_path, headers=headers).json()["state"] == "queued"
             assert worker.run_pending() == 1, client.get(job_path, headers=headers).text
         finally:
             pipeline.segment = original_segment
@@ -271,8 +350,8 @@ def backend(args):
                 "item_id": str(item_id),
                 "job_id": str(job_id),
                 "source_sha256": digest,
-                "create": created.status_code,
-                "upload": uploaded.status_code,
+                "create": 202,
+                "upload": 201,
                 "states": [queued.json()["state"], done.json()["state"]],
                 "assets": sorted(assets),
                 "prettified_path": urlsplit(pack.json()["prettified_url"]).path,
@@ -308,7 +387,6 @@ def backend(args):
             base_url=origin,
         ) as client:
             first = prepared(client, USER, "FixtureAlpha", "black", "new_with_tags")
-            second = prepared(client, USER, "FixtureBravo", "navy", "good")
             foreign = prepared(client, FOREIGN, "FixtureForeign", "olive", "good")
             headers = {"x-snaplist-user-id": str(USER)}
             denied = client.post(
@@ -321,13 +399,41 @@ def backend(args):
             server.lock = Lock()
             server.calls = []
             server.blocked = []
+            server.generated = make_image("FixtureBravo", "navy")
+            server.created = None
+            server.upload_path = None
+            server.uploaded = server.processed = server.queued_seen = False
             server.allowed = {
+                ("POST", "/v1/items"),
+                ("POST", "/__fixture/process"),
                 ("GET", "/v1/usage"),
                 ("POST", "/v1/events"),
                 ("POST", "/v1/exports"),
                 ("PATCH", f"/v1/items/{first['item_id']}/attributes"),
-                ("PATCH", f"/v1/items/{second['item_id']}/attributes"),
             }
+
+            def register_created(ids):
+                server.created = ids
+                upload = urlsplit(ids["upload_url"])
+                assert upload.netloc == urlsplit(origin).netloc
+                server.upload_path = upload.path + "?" + upload.query
+                server.allowed.update(
+                    {
+                        ("GET", f"/v1/jobs/{ids['job_id']}"),
+                        ("GET", f"/v1/items/{ids['item_id']}"),
+                        ("PATCH", f"/v1/items/{ids['item_id']}/attributes"),
+                    }
+                )
+                # Check the authentic claim predicate before browser upload.
+                assert worker_for(repository, storage).run_pending() == 0
+
+            def process():
+                complete(
+                    client, USER, "FixtureBravo", "navy", "good", server.generated, server.created
+                )
+
+            server.register_created = register_created
+            server.process = process
 
             def verification():
                 return {
@@ -337,8 +443,10 @@ def backend(args):
                         UUID(first["item_id"]), user_id=USER
                     ).attributes.condition.value,
                     "second_condition": repository.get_item(
-                        UUID(second["item_id"]), user_id=USER
-                    ).attributes.condition.value,
+                        UUID(server.created["item_id"]), user_id=USER
+                    ).attributes.condition.value
+                    if server.processed
+                    else None,
                     "foreign_refused": denied.status_code,
                     "intake": intake,
                 }
@@ -349,7 +457,7 @@ def backend(args):
                     {
                         "origin": origin,
                         "user_id": str(USER),
-                        "drafts": [first, second],
+                        "drafts": [first],
                     }
                 )
             )
@@ -407,14 +515,13 @@ class LoopbackProxy(BaseHTTPRequestHandler):
             connection.close()
 
     do_CONNECT = reject
-    do_GET = do_POST = do_PATCH = forward_local
+    do_GET = do_POST = do_PATCH = do_PUT = forward_local
 
 
-def browser_slice(fixture, chromium):
+def browser_slice(fixture, chromium, evidence_dir=None):
     from playwright.sync_api import sync_playwright
 
     origin = fixture["origin"]
-    target = fixture["drafts"][1]["server_item_id"]
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackProxy)
     proxy.origin = urlsplit(origin)
     proxy.denied = []
@@ -464,6 +571,7 @@ Object.defineProperty(navigator, "share", { value: async () => {
     drafts_json = json.dumps(fixture["drafts"])
     init += (
         f'localStorage.setItem("snaplist.anon-subject.v1", JSON.stringify({identity_json}));'
+        f'if (!localStorage.getItem("snaplist.drafts.v1")) '
         f'localStorage.setItem("snaplist.drafts.v1", JSON.stringify({drafts_json}));'
     )
     errors, outbound, downloads, local_requests = [], [], [], []
@@ -500,7 +608,44 @@ Object.defineProperty(navigator, "share", { value: async () => {
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("download", lambda download: downloads.append(download.suggested_filename))
             try:
-                page.goto(origin + "/")
+                page.goto(origin + "/fixture-intake.html")
+                baseline = evidence()
+                assert len(baseline["intake"]) == 2 and not baseline["calls"]
+                image = page.get_by_role("img", name="Generated schematic navy tee", exact=False)
+                image.wait_for()
+                assert image.evaluate("(image) => image.complete && image.naturalWidth === 256")
+                if evidence_dir:
+                    page.screenshot(path=evidence_dir / "01-generated-intake.png")
+                page.get_by_role("button", name="Use generated fixture").click()
+                page.get_by_text("Generated item ready for review", exact=True).wait_for(
+                    timeout=60000
+                )
+                seeded = evidence()
+                assert len(seeded["intake"]) == 3
+                target = seeded["intake"][-1]["item_id"]
+                started = [c for c in seeded["calls"] if c["path"] == "/v1/items"]
+                assert len(started) == 1 and started[0]["status"] == 202
+                assert started[0]["response"]["item_id"] == target
+                uploads = [c for c in seeded["calls"] if c["method"] == "PUT"]
+                assert len(uploads) == 1 and uploads[0]["status"] == 201
+                assert uploads[0]["request"]["sha256"] == seeded["intake"][-1]["source_sha256"]
+                polled = [
+                    c["response"]["state"]
+                    for c in seeded["calls"]
+                    if c["path"] == f"/v1/jobs/{seeded['intake'][-1]['job_id']}"
+                ]
+                assert polled == ["queued", "done"]
+                packs = [c for c in seeded["calls"] if c["path"] == f"/v1/items/{target}"]
+                assert len(packs) == 1 and packs[0]["status"] == 200
+                process_calls = [c for c in seeded["calls"] if c["path"] == "/__fixture/process"]
+                assert len(process_calls) == 1 and process_calls[0]["status"] == 200
+                assert process_calls[0]["request"] == {
+                    "item_id": target,
+                    "job_id": seeded["intake"][-1]["job_id"],
+                }
+                assert page.evaluate("window.__fixtureQA.workers") == 0
+                assert page.evaluate("window.__fixtureQA.camera") == 0
+                page.get_by_role("link", name="Review generated item").click()
                 page.get_by_text(
                     "SnapList — Generated image fixture (no real AI)", exact=True
                 ).wait_for()
@@ -532,6 +677,8 @@ Object.defineProperty(navigator, "share", { value: async () => {
                 page.get_by_role("button", name="Copy / share CSV").click()
                 page.get_by_text("CSV from the server", exact=True).wait_for()
                 page.get_by_text("We couldn't copy the CSV.", exact=False).wait_for()
+                if evidence_dir:
+                    page.screenshot(path=evidence_dir / "02-generated-item-export.png")
                 verified = evidence()
                 exports = [
                     call
@@ -565,10 +712,10 @@ Object.defineProperty(navigator, "share", { value: async () => {
                 intake = verified["intake"]
                 assert len(intake) == 3
                 assert len({row["source_sha256"] for row in intake}) == 3
-                assert intake[1]["item_id"] == target
+                assert intake[-1]["item_id"] == target
                 picture = urlsplit(rows[0]["PicURL"])
                 assert picture.netloc == urlsplit(origin).netloc and picture.scheme == "http"
-                assert picture.path == intake[1]["prettified_path"] and picture.query
+                assert picture.path == intake[-1]["prettified_path"] and picture.query
                 assert all(row["states"] == ["queued", "done"] for row in intake)
                 assert all(row["create"] == 202 and row["upload"] == 201 for row in intake)
                 assert all(row["model_cost"] is None for row in intake)
@@ -604,6 +751,7 @@ Object.defineProperty(navigator, "share", { value: async () => {
                         {
                             "connected_fixture_slice": "PASS",
                             "generated_jpeg_intake_api_and_worker": "PASS (all three)",
+                            "browser_create_upload_poll": "202 / 201 / queued to done",
                             "source_and_processed_asset_digests": "validated",
                             "exported_picture_path": "exact generated item prettified asset",
                             "model_metrics": "not measured; mask and extraction are stubs",
@@ -616,8 +764,8 @@ Object.defineProperty(navigator, "share", { value: async () => {
                             "os_delivery": "intentionally denied; no success claimed",
                             "camera_workers_outbound": 0,
                             "browser_page_errors": 0,
-                            "browser_fixture": "390x844, test-only initial Review "
-                            "and synthetic local data",
+                            "browser_fixture": "390x844, explicit test intake form followed by "
+                            "unchanged Review and Export",
                         },
                         indent=2,
                     )
@@ -637,6 +785,8 @@ Object.defineProperty(navigator, "share", { value: async () => {
 
 def orchestrate(args):
     assert args.api_python and args.node and args.chromium
+    if args.evidence_dir is not None:
+        assert args.evidence_dir.is_dir() and not any(args.evidence_dir.iterdir())
     with (
         tempfile.TemporaryDirectory(prefix="snaplist-connected-") as base,
         tempfile.TemporaryDirectory(prefix=".connected-fixture-", dir=ROOT / "apps") as copy,
@@ -747,7 +897,8 @@ def orchestrate(args):
                 bundles = list(dist.glob("_expo/static/js/web/index-*.js"))
                 assert len(bundles) == 1
                 assert fixture["origin"] in bundles[0].read_text(), "Stale Expo fixture origin"
-                browser_slice(fixture, args.chromium)
+                shutil.copy2(MOBILE / "test/fixture-intake.html", dist / "fixture-intake.html")
+                browser_slice(fixture, args.chromium, args.evidence_dir)
             finally:
                 process.terminate()
                 try:
@@ -767,6 +918,9 @@ def main():
     parser.add_argument("--api-python")
     parser.add_argument("--node")
     parser.add_argument("--chromium")
+    parser.add_argument(
+        "--evidence-dir", type=Path, help="Optional existing private screenshot directory"
+    )
     args = parser.parse_args()
     if args.backend:
         backend(args)
