@@ -172,6 +172,7 @@ export interface AuthState {
   /** `anon_<uuid>` before signup, `usr_<uuid>` after identity. Never an email. */
   subject: string;
   userId: string | null;
+  getCurrentUserId: () => string | null;
   isAnon: boolean;
   /**
    * The Supabase access token for `Authorization: Bearer ...`, or null when there is no
@@ -216,6 +217,7 @@ export function AuthProvider(props: { children: React.ReactNode }): JSX.Element 
    * a render — a sign-in must extend the *current* identity, not one captured at mount.
    */
   const userIdRef = useRef<string | null>(null);
+  const getCurrentUserId = useCallback(() => userIdRef.current, []);
 
   const getAccessToken = useCallback(async (): Promise<string | null> => {
     const client = clientRef.current;
@@ -322,6 +324,7 @@ export function AuthProvider(props: { children: React.ReactNode }): JSX.Element 
     ready,
     subject,
     userId,
+    getCurrentUserId,
     isAnon,
     getAccessToken,
     signInWithMagicLink,

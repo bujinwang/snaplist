@@ -86,6 +86,9 @@ export interface CaptureResult {
 
 interface DraftsState {
   items: DraftItem[];
+  /** Synchronous local queue observation for guarding async export delivery. */
+  getCurrentItems: () => readonly DraftItem[];
+  subscribeItemChanges: (listener: () => void) => () => void;
   isPro: boolean;
   online: boolean;
   /**
@@ -159,11 +162,18 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
   const [simulatePatchFailure, setSimulatePatchFailureState] = useState(false);
 
   const itemsRef = useRef<DraftItem[]>([]);
+  const itemListeners = useRef(new Set<() => void>());
+  const getCurrentItems = useCallback(() => itemsRef.current, []);
+  const subscribeItemChanges = useCallback((listener: () => void) => {
+    itemListeners.current.add(listener);
+    return () => { itemListeners.current.delete(listener); };
+  }, []);
   const onlineRef = useRef(true);
   const simulatePatchFailureRef = useRef(false);
 
   const commit = useCallback((next: DraftItem[]): void => {
     itemsRef.current = next;
+    itemListeners.current.forEach((listener) => listener());
     setItemsState(next);
     void saveDraftItems(next);
   }, []);
@@ -851,6 +861,8 @@ export function DraftsProvider(props: { children: React.ReactNode }): JSX.Elemen
 
   const value: DraftsState = {
     items,
+    getCurrentItems,
+    subscribeItemChanges,
     isPro,
     online,
     quota,

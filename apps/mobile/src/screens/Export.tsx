@@ -25,7 +25,7 @@
  * The free-tier wall emits `paywall_impression` with `trigger: export_limit`.
  */
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Pressable,
   ScrollView,
@@ -34,7 +34,9 @@ import {
   View,
 } from "react-native";
 
+import { useAuth } from "../auth/AuthProvider";
 import { useDrafts } from "../offline/DraftsProvider";
+import type { ExportLease } from "../lib/exportRequest";
 import { useNav } from "../navigation/NavContext";
 import type { DraftItem } from "../lib/types";
 import {
@@ -93,6 +95,7 @@ interface DeliveredView {
 
 export function ExportScreen(): JSX.Element {
   const drafts = useDrafts();
+  const auth = useAuth();
   const nav = useNav();
 
   const reviewable = useMemo(
@@ -102,11 +105,15 @@ export function ExportScreen(): JSX.Element {
   );
 
   const [marketplace, setMarketplace] = useState<MarketplaceId>("ebay");
+  const marketplaceRef = useRef<MarketplaceId>("ebay");
   const [copied, setCopied] = useState(false);
   const [showLimitWall, setShowLimitWall] = useState(false);
   const [exportCount, setExportCount] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const exportInFlight = useRef(false);
+  const coordinator = nav.exportRequests;
+  const busy = useSyncExternalStore(coordinator.subscribe, coordinator.busy, coordinator.busy);
+  const leaseRef = useRef<ExportLease | null>(null);
+  const outcomeRef = useRef<ExportSelection | null>(null);
+  const requestUserRef = useRef<string | null>(null);
   const [outcomeFor, setOutcomeFor] = useState<ExportSelection | null>(null);
   const [liveFailure, setLiveFailure] = useState<string | null>(null);
   const [delivered, setDelivered] = useState<DeliveredView | null>(null);
@@ -116,7 +123,46 @@ export function ExportScreen(): JSX.Element {
   const delivery = useMemo(() => createCsvDelivery(), []);
 
   const selectedItem = selectExportDraft(reviewable, nav.exportItemId);
-  const visibleOutcome = sameExportSelection(
+
+  // Observe queue commits synchronously (before React's next render) so a
+  // changed and immediately restored draft still invalidates its old lease.
+  useLayoutEffect(() => {
+    const unsubscribe = drafts.subscribeItemChanges(() => {
+      const expected = outcomeRef.current;
+      if (!expected) return;
+      const latest = drafts.getCurrentItems().find(it => it.item_id === expected.localItemId) ?? null;
+      if (!sameExportSelection(expected, exportSelectionFor(latest, expected.marketplace))) {
+        if (leaseRef.current) coordinator.invalidate(leaseRef.current);
+        clearOutcome();
+      }
+    });
+    return () => {
+      unsubscribe();
+      // A new Export screen can mount while this old promise is draining.
+      // Its request is still locked, but may never initiate new delivery.
+      if (leaseRef.current) coordinator.invalidate(leaseRef.current);
+    };
+  }, [coordinator, drafts.getCurrentItems, drafts.subscribeItemChanges]);
+
+  // An account change invalidates earlier visible output as well as delivery.
+  useLayoutEffect(() => {
+    if (outcomeRef.current && requestUserRef.current !== auth.userId) {
+      if (leaseRef.current) coordinator.invalidate(leaseRef.current);
+      clearOutcome();
+    }
+  }, [auth.userId, coordinator]);
+
+  const isLeaseCurrent = (lease: ExportLease): boolean => {
+    const target = nav.getCurrentTarget();
+    if (auth.getCurrentUserId() !== requestUserRef.current || target.route !== "export" || target.exportItemId !== lease.selection.localItemId ||
+        marketplaceRef.current !== lease.selection.marketplace) {
+      coordinator.invalidate(lease);
+      return false;
+    }
+    const latest = drafts.getCurrentItems().find(it => it.item_id === lease.selection.localItemId) ?? null;
+    return coordinator.isCurrent(lease, exportSelectionFor(latest, marketplaceRef.current));
+  };
+  const visibleOutcome = requestUserRef.current === auth.userId && sameExportSelection(
     outcomeFor,
     exportSelectionFor(selectedItem, marketplace),
   );
@@ -141,6 +187,7 @@ export function ExportScreen(): JSX.Element {
   const handleLiveExport = async (
     item: DraftItem,
     market: MarketplaceId,
+    lease: ExportLease,
   ): Promise<void> => {
     const serverItemId = item.server_item_id;
     if (!serverItemId) {
@@ -161,7 +208,9 @@ export function ExportScreen(): JSX.Element {
       marketplace: toMarketplaceWire(market),
       sink,
       delivery,
+      isCurrent: () => isLeaseCurrent(lease),
     });
+    if (!isLeaseCurrent(lease)) return;
     if (!result.ok) {
       // No delivery: `export_clicked` stands alone; `export_delivered` was not emitted.
       if (result.quotaExceeded) {
@@ -201,7 +250,9 @@ export function ExportScreen(): JSX.Element {
   const handleMockExport = async (
     item: DraftItem,
     market: MarketplaceId,
+    lease: ExportLease,
   ): Promise<void> => {
+    if (!isLeaseCurrent(lease)) return;
     if (!drafts.isPro && exportCount >= MOCK_EXPORT_LIMIT) {
       // Publish the mock cap as data instead of hardcoding it in the wall copy.
       setQuotaWallInfo({
@@ -225,6 +276,7 @@ export function ExportScreen(): JSX.Element {
     });
 
     await delay(300); // simulate writing/downloading the file
+    if (!isLeaseCurrent(lease)) return;
     const bytes = csvBytes(preview);
     track("export_delivered", {
       item_id: eventItemId(item),
@@ -239,35 +291,43 @@ export function ExportScreen(): JSX.Element {
   };
 
   const clearOutcome = (): void => {
+    outcomeRef.current = null;
     setOutcomeFor(null);
     setCopied(false);
     setDelivered(null);
     setLiveFailure(null);
+    setShowLimitWall(false);
+    setQuotaWallInfo(null);
   };
 
   const handleExport = async (): Promise<void> => {
-    // A ref guards two presses before React commits the disabled button.
-    if (!selectedItem || exportInFlight.current) return;
-    const item = selectedItem;
-    const market = marketplace;
-    exportInFlight.current = true;
-    setBusy(true);
+    // The provider-wide coordinator blocks two presses before render and
+    // across navigation/remounts. Reject a handler from an obsolete render.
+    if (!selectedItem || coordinator.busy() || marketplaceRef.current !== marketplace ||
+        auth.getCurrentUserId() !== auth.userId) return;
+    const target = nav.getCurrentTarget();
+    if (target.route !== "export") return;
+    const latest = selectExportDraft(drafts.getCurrentItems(), target.exportItemId);
+    const selection = exportSelectionFor(selectedItem, marketplace);
+    if (!latest || !selection || !sameExportSelection(selection, exportSelectionFor(latest, marketplace))) return;
+    // Pin an unambiguous implicit choice before taking the lease; navigation
+    // itself invalidates older leases on explicit selection change.
+    nav.navigate("export", latest.item_id);
+    const lease = coordinator.begin(selection);
+    if (!lease) return;
+    leaseRef.current = lease;
     clearOutcome();
-    setOutcomeFor(exportSelectionFor(item, market));
-    setQuotaWallInfo(null);
-    // A single automatically selected item becomes an explicit choice as
-    // soon as the seller exports it, even if the draft queue later changes.
-    nav.navigate("export", item.item_id);
+    outcomeRef.current = selection;
+    requestUserRef.current = auth.userId;
+    setOutcomeFor(selection);
     try {
-      if (hasApi) await handleLiveExport(item, market);
-      else await handleMockExport(item, market);
+      if (hasApi) await handleLiveExport(latest, marketplace, lease);
+      else await handleMockExport(latest, marketplace, lease);
     } catch {
-      // A delivery adapter exception must not leave Export locked forever
-      // or imply a successful delivery.
-      setLiveFailure("We couldn't complete the export. Check your item and try again.");
+      if (isLeaseCurrent(lease)) setLiveFailure("We couldn't complete the export. Check your item and try again.");
     } finally {
-      exportInFlight.current = false;
-      setBusy(false);
+      if (leaseRef.current === lease) leaseRef.current = null;
+      coordinator.finish(lease);
     }
   };
 
@@ -277,8 +337,9 @@ export function ExportScreen(): JSX.Element {
   return (
     <View style={styles.body}>
       <Text style={styles.h}>Export</Text>
+      {busy && <Text style={styles.note} accessibilityLiveRegion="polite">An export is finishing. Wait before starting another, even if you left and returned. A server request or OS share already started cannot be recalled.</Text>}
 
-      {showLimitWall ? (
+      {visibleOutcome && showLimitWall ? (
         <PaywallCard
           trigger="export_limit"
           quota={quotaWallInfo ?? drafts.quota}
@@ -310,7 +371,8 @@ export function ExportScreen(): JSX.Element {
                 accessibilityState={{ selected: marketplace === m.id, disabled: busy }}
                 disabled={busy}
                 onPress={() => {
-                  if (exportInFlight.current) return;
+                  if (coordinator.busy()) return;
+                  marketplaceRef.current = m.id;
                   setMarketplace(m.id);
                   clearOutcome();
                 }}
@@ -343,7 +405,7 @@ export function ExportScreen(): JSX.Element {
                 accessibilityState={{ selected: selectedItem?.item_id === it.item_id, disabled: busy }}
                 disabled={busy}
                 onPress={() => {
-                  if (exportInFlight.current) return;
+                  if (coordinator.busy()) return;
                   nav.navigate("export", it.item_id);
                   clearOutcome();
                 }}
@@ -377,6 +439,9 @@ export function ExportScreen(): JSX.Element {
                 : "CSV from the server"
               : "CSV preview"}
           </Text>
+          {!selectedDelivered && <Text style={styles.note}>{hasApi
+            ? "Illustrative local preview only. The server generates the live export; this is not a verified marketplace file."
+            : "Demo preview only. Simulated export does not write or publish a file."}</Text>}
           <ScrollView style={styles.csvBox} horizontal>
             <Text style={styles.csv}>{shownCsv || "(no item selected)"}</Text>
           </ScrollView>
