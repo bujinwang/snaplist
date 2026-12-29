@@ -125,6 +125,7 @@ export function PaywallCard(props: PaywallCardProps): JSX.Element {
       <Text style={styles.kicker}>SnapList {planOffered === "pro" ? "Pro" : "Starter"}</Text>
       <Text style={styles.title}>{copy.title}</Text>
       <Text style={styles.body}>{copy.body}</Text>
+      {!hasApi && <Text style={styles.body}>Demo limit only. No payment or subscription is created.</Text>}
       {copy.planLine ? <Text style={styles.plan}>{copy.planLine}</Text> : null}
       <Pressable
         style={({ pressed }) => [

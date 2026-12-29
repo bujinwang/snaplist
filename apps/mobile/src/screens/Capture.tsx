@@ -160,6 +160,7 @@ function CaptureContent({ camera }: { camera: CaptureCameraPort }): JSX.Element 
     if (shutter === "saving") return "Saving photo…";
     if (checking) return "Checking camera…";
     if (cameraLive && !cameraReady) return "Starting camera…";
+    if (!cameraLive) return mode === "batch" ? "Capture sample + queue" : "Capture sample item";
     if (mode === "batch") return "Capture + queue";
     return "Capture";
   };
@@ -243,8 +244,11 @@ function CaptureContent({ camera }: { camera: CaptureCameraPort }): JSX.Element 
           shutter !== "idle" && styles.shutterBusy,
           pressed && styles.pressed,
         ]}
-        onPress={() => void handleCapture()}
+        accessibilityRole="button"
+        accessibilityLabel={cameraLive && !shutterDisabled ? "Capture garment photo" : shutterLabel()}
+        accessibilityState={{ disabled: shutterDisabled, busy: shutter !== "idle" }}
         disabled={shutterDisabled}
+        onPress={() => void handleCapture()}
       >
         {shutter !== "idle" || checking || (cameraLive && !cameraReady) ? (
           <ActivityIndicator size="small" color="#FFFFFF" />
