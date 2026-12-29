@@ -399,7 +399,9 @@ function ReviewItem(props: { item: DraftItem }): JSX.Element {
 
       <Pressable
         style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
-        onPress={() => nav.navigate("export")}
+        accessibilityRole="button"
+        accessibilityLabel="Export the item you are reviewing"
+        onPress={() => nav.navigate("export", item.item_id)}
       >
         <Text style={styles.exportBtnText}>Export this item →</Text>
       </Pressable>
