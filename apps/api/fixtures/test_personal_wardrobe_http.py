@@ -337,3 +337,26 @@ def test_http_failure_demands_reload_and_revision_fence_prevents_duplicate_mutat
             200,
             {"wardrobeRevision": 1, "items": [result["item"]]},
         )
+
+
+def test_noncanonical_leading_slashes_are_not_normalized_into_mutation_routes(repo):
+    a = repo.create_owner()
+    with serve_wardrobe_fixture(repo, a) as endpoint:
+        for method, path, data in [
+            ("GET", "//wardrobe", None),
+            ("POST", "//wardrobe", {"item": shirt(), "expectedWardrobeRevision": 0}),
+            ("GET", "///profile", None),
+            ("PUT", "///profile", {"profile": profile(), "expectedProfileRevision": 0}),
+        ]:
+            assert request(endpoint, method, path, data) == (404, {"error": "not_found"})
+        assert request(endpoint, "GET", "/export") == (
+            200,
+            {
+                "fixtureOnly": True,
+                "wardrobeRevision": 0,
+                "items": [],
+                "tombstones": [],
+                "profileRevision": 0,
+                "profile": None,
+            },
+        )

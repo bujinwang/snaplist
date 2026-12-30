@@ -129,6 +129,11 @@ def serve_wardrobe_fixture(
             return values[0] if values else None
 
         def _fence(self) -> None:
+            # BaseHTTPRequestHandler normalizes a leading // in self.path; refuse
+            # a rewritten raw request-target rather than letting it select a route.
+            raw_parts = self.requestline.split()
+            if len(raw_parts) != 3 or raw_parts[1] != self.path:
+                raise _RequestFailure(404, "not_found")
             # Exact loopback Host (including allocated port), and never support
             # cross-origin requests/CORS. Same-origin requests may include Origin.
             host = f"127.0.0.1:{self.server.server_port}"
