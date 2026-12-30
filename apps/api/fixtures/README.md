@@ -133,3 +133,63 @@ well; an old response may finish before revocation. This fixture does not includ
 that browser/transport adapter, real authentication, process recovery, secure
 storage, production API, data migration or a live provider. Never ingest real
 user data or run on a shared/untrusted host.
+
+### Same-origin browser fixture runner and typed client
+
+`personal_wardrobe_browser.serve_browser_fixture(repo, caller, static_root)`
+starts a **second** dedicated ephemeral IPv4 loopback listener to serve an
+explicit absolute, generated synthetic test build containing `index.html`. No
+production app entry is mounted. It serves only exact files under that root
+(no directory listings, query routes, traversal or symlinks) and the fixed
+`/__wardrobe_fixture` paths from the table above. The runner owns and shuts down
+both listeners, but the explicitly supplied disposable repository remains open
+for subsequent synthetic reload/restore tests. Do not pass an actual app source
+tree or customer content as the static root.
+
+The runner yields only `BrowserFixtureEndpoint(base_url, epoch)`. The public,
+random `epoch` is an instance freshness fence, not an owner, secret or
+authentication grant. Playwright must explicitly inject that public value and
+the exact loopback origin into its test-only entry; no storage, URL query or
+ambient settings provide a fallback. The browser client is
+`apps/mobile/test/wardrobe-fixture/client.ts`, compiled/injected only into
+an explicit synthetic browser harness:
+
+```ts
+createWardrobeFixtureClient({
+  origin: explicitRunnerOrigin,
+  epoch: explicitRunnerEpoch,
+  getCurrentEpoch: () => currentViewEpoch,
+  fetchImpl: window.fetch.bind(window),
+});
+```
+
+Leave `currentViewEpoch` null for no active fixture; invalidate it on view
+exit or scope switch. Create a fresh runner/client for another scope. The
+client sends only the public `X-Fixture-View-Epoch`; the relay checks it and
+inserts the backend's fixed generation and listener instance headers
+server-side. Server-side owner capabilities are never returned. The relay
+accepts only the same-origin Host/Origin and exact method/path set; no external
+origins, redirects, CORS, hidden credentials, dynamic proxy target, or caller
+selection. The response includes the runner's public epoch, and the client
+checks it against its active view before and after parsing. Response data,
+identities and mutation revision transitions are validated before delivery.
+Mutations are serialized with no automatic retry. A conflict or uncertain
+mutation blocks further writes on that resource until an explicit scoped
+list/profile/export reload. The UI must still check its active view epoch
+before applying a resolved result, and clear view state on switch.
+
+The client yields `{ok:true,value}` or `{ok:false,reason}` with narrow fixed
+reasons: stale, conflict, invalid, unavailable, not_found, reload_required.
+Use the response fields from the table above. `listWardrobe`, `getItem`,
+`createItem`, `updateItem`, `deleteItem`, `getProfile`, `setProfile`,
+`clearProfile`, `exportWardrobe` are the only transport methods; never pass
+owner IDs, user data, tradition/creator fields, photos or sensitive context.
+Exports are data objects only, not filesystem or sharing operations.
+Responses beyond 16 MiB are refused in this synthetic browser proof; it is
+not a bulk export transport. These local fences do not establish real auth,
+online access controls, encryption, process recovery or multi-client security.
+
+```sh
+python -m pytest --confcutdir=apps/api/fixtures apps/api/fixtures -o addopts='' -q
+cd apps/mobile && node --test test/wardrobe-fixture-client.test.mjs
+```
