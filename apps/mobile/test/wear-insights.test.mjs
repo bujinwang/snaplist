@@ -179,3 +179,15 @@ test("caps fail without silent truncation or eviction of customer history", () =
   const oversized = Array.from({ length: MAX_INSIGHT_WARDROBE_ITEMS + 1 }, (_, i) => fixture(`id-${i}`, "top"));
   assert.equal(summarizeWear(oversized, [], range), null);
 });
+
+test("exact integer-cent division near the safe integer boundary cannot round up incorrectly", () => {
+  const eleven = logged(...Array.from({ length: 11 }, (_, i) => [`2026-12-${String(i + 1).padStart(2, "0")}`, ["top"]]));
+  const costCad = 90071992547409.89;
+  // Exact 9007199254740989 cents / 11 = 818836295885544 + 5/11 cents;
+  // floating division can round the quotient to x.5 prematurely and select x+1.
+  assert.equal(row(summary(eleven, [{ itemId: "top", costCad }]), "top").costPerRecordedWearCad, 8188362958855.44);
+  const two = logged(["2026-12-01", ["top"]], ["2026-12-02", ["top"]]);
+  const three = logged(["2026-12-01", ["top"]], ["2026-12-02", ["top"]], ["2026-12-03", ["top"]]);
+  assert.equal(row(summary(two, [{ itemId: "top", costCad: 0.01 }]), "top").costPerRecordedWearCad, 0.01, "half cent rounds up");
+  assert.equal(row(summary(three, [{ itemId: "top", costCad: 0.01 }]), "top").costPerRecordedWearCad, 0, "less than half cent rounds down");
+});

@@ -9,6 +9,7 @@ const MAX_ID_LENGTH = 128;
 const CATEGORIES: readonly Category[] = ["top", "bottom", "dress", "outerwear", "shoes", "bag", "accessory"];
 
 export interface WearItemSnapshot {
+  /** Permanent garment ID scoped to its owner. Never recycle this ID after archive/removal. */
   itemId: string;
   name: string;
   category: Category;
@@ -141,7 +142,9 @@ function copyRecord(record: WearRecord): WearRecord {
  * Record one deliberately selected set of owned, currently available items for a civil day.
  * A duplicate day is not replaced or merged silently (multiple events/day can be a later feature).
  * The caller supplies the scoped wardrobe snapshot and history; this helper is not identity proof.
- * Historical labels are copied, not linked to mutable or later-removed wardrobe records.
+ * Callers must keep garment IDs permanent and never reuse a removed/archived item ID for a
+ * different garment within that owner's wardrobe. Historical labels are copied, not linked
+ * to mutable or later-removed wardrobe records.
  */
 export function recordWear(
   wardrobe: readonly WardrobeItem[], history: readonly WearRecord[], day: string, itemIds: readonly string[],
@@ -185,6 +188,16 @@ function cadCents(value: unknown): number | null {
   return Number.isSafeInteger(whole) && Number.isSafeInteger(cents) ? cents : null;
 }
 
+/** Integer-cent quotient/remainder avoids mis-rounding near Number.MAX_SAFE_INTEGER. */
+function roundedCostPerRecordedWear(cents: number, recordedWears: number): number {
+  // Both operands are validated nonnegative safe integers; recordedWears is 1..MAX_WEAR_DAYS.
+  // Subtract the exact integer remainder first so division has an integral quotient. The
+  // half-up comparison has small operands (remainder < recordedWears) and cannot overflow.
+  const remainder = cents % recordedWears;
+  const quotient = (cents - remainder) / recordedWears;
+  return (quotient + (2 * remainder >= recordedWears ? 1 : 0)) / 100;
+}
+
 function readCosts(value: unknown): Map<string, number> {
   const costs = new Map<string, number>();
   // Bad optional cost records cannot make otherwise valid wear history unusable. Treat as unknown.
@@ -206,6 +219,7 @@ function readCosts(value: unknown): Map<string, number> {
  * Summarize only recorded item/day selections in an inclusive, explicitly chosen range.
  * No log means no recorded wear, never proof that a garment is unused, unwanted or for sale.
  * History-only items keep their last applicable saved label rather than borrowing a new current item.
+ * This relies on stable, owner-scoped garment IDs never being recycled for different garments.
  * Invalid history/current snapshot/range yields null, not misleading zeroes.
  */
 export function summarizeWear(
@@ -242,7 +256,7 @@ export function summarizeWear(
   const items = [...rows.values()].map((row) => {
     const cents = explicitCosts.get(row.itemId);
     return { ...row, costPerRecordedWearCad: cents !== undefined && row.recordedWears > 0
-      ? Math.round(cents / row.recordedWears) / 100 : null };
+      ? roundedCostPerRecordedWear(cents, row.recordedWears) : null };
   }).sort((a, b) => b.recordedWears - a.recordedWears || lexicalCompare(a.itemId, b.itemId));
   const unloggedCurrentItemIds = items.filter((row) => row.currentlyOwned && row.recordedWears === 0)
     .map((row) => row.itemId).sort(lexicalCompare);
