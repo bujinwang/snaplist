@@ -3,12 +3,18 @@
  * kept separate from resale drafts. No live weather, identity, calendar, photo,
  * product, payment, or shopping integration; all edits are memory-only.
  */
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
 } from "react-native";
 import { recommendOutfits, recommendShoppingGaps } from "../style/engine";
 import type { Category, Outfit, OutfitContext, ShoppingGap, StyleProfile, WardrobeItem } from "../style/types";
+import { recordWear, summarizeWear, type WearCost, type WearRecord } from "../style/wearInsights";
+import {
+  acknowledgeShoppingReview, defaultShoppingAlertPreference, evaluateDueShoppingReview,
+  evaluateShoppingCadence, optInShoppingCadence, type ShoppingAcknowledgementOutcome,
+  type ShoppingAlertPreference, type ShoppingCadence,
+} from "../style/shoppingCadence";
 
 const CATEGORIES: ReadonlyArray<Category> = ["top", "bottom", "dress", "outerwear", "shoes", "bag", "accessory"];
 const CATEGORY_LABEL: Record<Category, string> = {
@@ -19,7 +25,9 @@ const WARMTH_LABEL = ["0 · light", "1 · mild", "2 · warm", "3 · insulated"] 
 const TABS = ["Today", "My Wardrobe", "My Style", "Shop Smarter"] as const;
 type StyleTab = typeof TABS[number];
 type ContextInput = Omit<OutfitContext, "temperatureC"> & { temperature: string };
-type ItemInput = Omit<WardrobeItem, "id" | "styles" | "occasions"> & { styles: string; occasions: string };
+type ItemInput = Omit<WardrobeItem, "id" | "styles" | "occasions"> & {
+  styles: string; occasions: string; cost: string;
+};
 type ProfileInput = Record<Exclude<keyof StyleProfile, "budgetCad">, string> & { budget: string };
 
 const BLANK_CONTEXT: ContextInput = {
@@ -29,7 +37,7 @@ const BLANK_PROFILE: ProfileInput = {
   preferredColors: "", preferredStyles: "", avoidColors: "", traditions: "", favoriteCreators: "", budget: "100",
 };
 const BLANK_ITEM: ItemInput = {
-  name: "", category: "top", color: "", warmth: 1, styles: "", occasions: "", available: true,
+  name: "", category: "top", color: "", warmth: 1, styles: "", occasions: "", available: true, cost: "",
 };
 const SAMPLE_CONTEXT: ContextInput = {
   occasion: "Dinner", activity: "Walking", dressCode: "Casual", temperature: "8", precipitation: "rain",
@@ -83,8 +91,28 @@ function parseProfile(value: ProfileInput): StyleProfile | null {
     favoriteCreators: labels(value.favoriteCreators), budgetCad,
   };
 }
-function itemToInput(item: WardrobeItem): ItemInput {
-  return { ...item, styles: item.styles.join(", "), occasions: item.occasions.join(", ") };
+/** Blank means no known cost. A typed acquisition cost must be CAD, not a market quote. */
+function parseCost(value: string): number | null | undefined {
+  const text = value.trim();
+  if (!text) return undefined;
+  if (!/^\d+(?:\.\d{1,2})?$/.test(text)) return null;
+  return parseNumber(text, 0, 100000);
+}
+function itemToInput(item: WardrobeItem, costs: readonly WearCost[]): ItemInput {
+  const cost = costs.find((entry) => entry.itemId === item.id)?.costCad;
+  return { ...item, styles: item.styles.join(", "), occasions: item.occasions.join(", "),
+    cost: cost === undefined ? "" : cost.toFixed(2) };
+}
+const COLOR_SWATCHES: Record<string, string> = {
+  cream: "#F2E8CC", white: "#FFFFFF", navy: "#25354E", black: "#252525",
+  charcoal: "#535457", tan: "#BE9668", olive: "#687244", red: "#AF373A",
+  blue: "#4576B4", green: "#427A58", pink: "#DB90B1", brown: "#795239",
+  gray: "#909296", grey: "#909296", burgundy: "#713645", beige: "#DCC5A4",
+};
+function Swatch({ color }: { color: string }): JSX.Element | null {
+  const value = Object.prototype.hasOwnProperty.call(COLOR_SWATCHES, color.trim().toLowerCase())
+    ? COLOR_SWATCHES[color.trim().toLowerCase()] : undefined;
+  return value ? <View accessible={false} style={[styles.swatch, { backgroundColor: value }]} /> : null;
 }
 function Action({ title, onPress, selected, disabled, subtle = false, label }: {
   title: string; onPress: () => void; selected?: boolean; disabled?: boolean; subtle?: boolean; label?: string;
@@ -141,16 +169,37 @@ export function StyleCompanionScreen(): JSX.Element {
   const [profileInput, setProfile] = useState<ProfileInput>({ ...BLANK_PROFILE });
   const [itemInput, setItem] = useState<ItemInput>({ ...BLANK_ITEM });
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [nextId, setNextId] = useState(1);
+  const nextId = useRef(1);
   const [chosenId, setChosenId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
-  const [history, setHistory] = useState<string[][]>([]);
+  const [history, setHistory] = useState<WearRecord[]>([]);
+  const [wearDay, setWearDay] = useState("");
+  const [fromDay, setFromDay] = useState("");
+  const [toDay, setToDay] = useState("");
+  const [costs, setCosts] = useState<WearCost[]>([]);
+  const [cadenceChoice, setCadenceChoice] = useState<ShoppingCadence>("off");
+  const [firstReviewOn, setFirstReviewOn] = useState("");
+  const [reviewAsOf, setReviewAsOf] = useState("");
+  const [schedule, setSchedule] = useState<ShoppingAlertPreference>(defaultShoppingAlertPreference);
+  // Synchronous ref fencing prevents an old event closure from consuming a
+  // different schedule, date or changed wardrobe/profile/context review.
+  const reviewGeneration = useRef(0);
+  const renderedReviewGeneration = reviewGeneration.current;
+  const wearGeneration = useRef(0);
+  const renderedWearGeneration = wearGeneration.current;
 
   const context = useMemo(() => parseContext(contextInput), [contextInput]);
   const profile = useMemo(() => parseProfile(profileInput), [profileInput]);
   const enteredTemperature = parseNumber(contextInput.temperature, -1000, 1000);
   const extreme = enteredTemperature !== null && (enteredTemperature < -25 || enteredTemperature > 40);
   const ready = context !== null && profile !== null;
+  const itemCost = parseCost(itemInput.cost);
+  const wearSummary = useMemo(() => summarizeWear(wardrobe, history, { fromDay, toDay }, costs),
+    [wardrobe, history, fromDay, toDay, costs]);
+  const cadence = useMemo(() => evaluateShoppingCadence(schedule, reviewAsOf), [schedule, reviewAsOf]);
+  const dueReview = useMemo(() => context && profile
+    ? evaluateDueShoppingReview(schedule, reviewAsOf, wardrobe, profile, context) : null,
+    [schedule, reviewAsOf, wardrobe, profile, context]);
   const outfits: Outfit[] = useMemo(() => context && profile
     ? recommendOutfits(wardrobe, profile, context).slice(0, 3) : [], [wardrobe, profile, context]);
   const gaps: ShoppingGap[] = useMemo(() => context && profile
@@ -163,25 +212,39 @@ export function StyleCompanionScreen(): JSX.Element {
     look.itemIds.filter((id) => !chosenItems.includes(id)).length === 1) : [];
   const mode = sampleMode ? "Fictional sample closet" : "Blank/manual test closet";
 
+  function invalidateReview(): void { reviewGeneration.current += 1; }
+  function invalidateWear(): void { wearGeneration.current += 1; }
+  function invalidateStyleInputs(): void { invalidateReview(); invalidateWear(); }
   function reset(sample: boolean): void {
+    invalidateStyleInputs();
     setSampleMode(sample);
     setWardrobe(sample ? fictionalWardrobe() : []);
     setContext({ ...(sample ? SAMPLE_CONTEXT : BLANK_CONTEXT) });
     setProfile({ ...(sample ? SAMPLE_PROFILE : BLANK_PROFILE) });
     setItem({ ...BLANK_ITEM });
     setEditingId(null);
-    setNextId(1);
+    nextId.current = 1;
     setChosenId(null);
     setHistory([]);
+    setWearDay("");
+    setFromDay("");
+    setToDay("");
+    setCosts([]);
+    setCadenceChoice("off");
+    setFirstReviewOn("");
+    setReviewAsOf("");
+    setSchedule(defaultShoppingAlertPreference());
     setFeedback(sample ? "Loaded a fictional example. Nothing was imported." : "Started a blank test closet.");
     setTab("Today");
   }
   function changeContext<K extends keyof ContextInput>(key: K, value: ContextInput[K]): void {
+    invalidateStyleInputs();
     setContext((old) => ({ ...old, [key]: value }));
     setChosenId(null);
     setFeedback("");
   }
   function changeProfile<K extends keyof ProfileInput>(key: K, value: ProfileInput[K]): void {
+    invalidateStyleInputs();
     setProfile((old) => ({ ...old, [key]: value }));
     setChosenId(null);
     setFeedback("");
@@ -191,18 +254,22 @@ export function StyleCompanionScreen(): JSX.Element {
   }
   function saveItem(): void {
     const name = itemInput.name.trim(), color = itemInput.color.trim().toLowerCase();
-    if (!name || !color) return;
+    if (!name || !color || itemCost === null) return;
     if (editingId === null && wardrobe.length >= 100) {
       setFeedback("Test closet limited to 100 manual entries for this offline review.");
       return;
     }
-    const id = editingId ?? `test-${nextId}`;
+    const id = editingId ?? `test-${nextId.current++}`;
+    invalidateStyleInputs();
     const item: WardrobeItem = {
       id, name, color, category: itemInput.category, warmth: itemInput.warmth,
       styles: tags(itemInput.styles), occasions: tags(itemInput.occasions), available: itemInput.available,
     };
     setWardrobe((old) => editingId === null ? [...old, item] : old.map((entry) => entry.id === id ? item : entry));
-    if (editingId === null) setNextId((n) => n + 1);
+    setCosts((old) => {
+      const rest = old.filter((entry) => entry.itemId !== id);
+      return itemCost === undefined ? rest : [...rest, { itemId: id, costCad: itemCost }];
+    });
     setItem({ ...BLANK_ITEM });
     setEditingId(null);
     setChosenId(null);
@@ -210,33 +277,115 @@ export function StyleCompanionScreen(): JSX.Element {
   }
   function editItem(item: WardrobeItem): void {
     setEditingId(item.id);
-    setItem(itemToInput(item));
+    setItem(itemToInput(item, costs));
     setFeedback(`Editing ${item.name}. Use Save item below.`);
   }
   function availability(item: WardrobeItem): void {
+    invalidateStyleInputs();
     setWardrobe((old) => old.map((entry) => entry.id === item.id ? { ...entry, available: !entry.available } : entry));
     if (editingId === item.id) setItem((old) => ({ ...old, available: !item.available }));
     setChosenId(null);
     setFeedback(`${item.name} marked ${item.available ? "in laundry / unavailable" : "available"}.`);
   }
   function deleteItem(item: WardrobeItem): void {
+    invalidateStyleInputs();
+    setCosts((old) => old.filter((entry) => entry.itemId !== item.id));
     setWardrobe((old) => old.filter((entry) => entry.id !== item.id));
     if (editingId === item.id) {
       setEditingId(null);
       setItem({ ...BLANK_ITEM });
     }
     setChosenId(null);
-    setFeedback(`${item.name} removed from the temporary closet.`);
+    setFeedback(`${item.name} removed from the temporary closet. Recorded history stays in this session.`);
   }
   function chooseLook(look: Outfit): void {
+    invalidateWear();
     setChosenId(look.id);
     setFeedback("Selected for this test session only.");
   }
-  function logWorn(): void {
+  function changeWearDay(value: string): void {
+    invalidateWear();
+    setWearDay(value);
+    setFeedback("");
+  }
+  function logWorn(expectedGeneration: number): void {
+    if (expectedGeneration !== wearGeneration.current) {
+      setFeedback("This outfit or wear day changed. Nothing logged.");
+      return;
+    }
     if (!chosen) return;
-    const names = chosen.itemIds.flatMap((id) => itemById.get(id)?.name ?? []);
-    setHistory((old) => [names, ...old].slice(0, 7));
+    const result = recordWear(wardrobe, history, wearDay, chosen.itemIds);
+    if (!result.ok) { setFeedback(result.reason); return; }
+    invalidateWear();
+    setHistory(result.history);
     setFeedback("Logged a fictional wear for this session only.");
+  }
+  function changeReviewDate(value: string): void {
+    invalidateReview();
+    setReviewAsOf(value);
+    setFeedback("");
+  }
+  function changeCadenceChoice(value: ShoppingCadence): void {
+    invalidateReview();
+    setCadenceChoice(value);
+    setFeedback("");
+  }
+  function changeFirstReviewOn(value: string): void {
+    invalidateReview();
+    setFirstReviewOn(value);
+    setFeedback("");
+  }
+  function applySchedule(expectedGeneration: number): void {
+    if (expectedGeneration !== reviewGeneration.current) {
+      setFeedback("Review inputs changed. No cadence applied.");
+      return;
+    }
+    if (cadenceChoice === "off") {
+      if (schedule.cadence !== "off") {
+        invalidateReview();
+        setSchedule(defaultShoppingAlertPreference());
+      }
+      setFeedback("Foreground shopping review is off. No alerts were activated.");
+      return;
+    }
+    if (schedule.cadence === cadenceChoice && schedule.firstReviewOn === firstReviewOn) {
+      setFeedback("Existing cadence retained, including any review acknowledgement.");
+      return;
+    }
+    const next = optInShoppingCadence(cadenceChoice, firstReviewOn);
+    if (next === null) { setFeedback("Enter a valid first review day (YYYY-MM-DD)."); return; }
+    invalidateReview();
+    setSchedule(next);
+    setFeedback("Foreground review cadence saved for this temporary session only.");
+  }
+  function acknowledgeReview(expectedGeneration: number, expectedDueOn: string, decision: ShoppingAcknowledgementOutcome): void {
+    if (expectedGeneration !== reviewGeneration.current) {
+      setFeedback("This review changed. Nothing acknowledged; review the latest inputs.");
+      return;
+    }
+    if (!dueReview || (dueReview.status !== "ready" && dueReview.status !== "no_recommendation")
+        || dueReview.dueOn !== expectedDueOn) {
+      setFeedback("This review is not current. Nothing acknowledged.");
+      return;
+    }
+    const result = acknowledgeShoppingReview(schedule, reviewAsOf, expectedDueOn, decision);
+    if (result.status !== "acknowledged") {
+      setFeedback("This review is not current. Nothing acknowledged.");
+      return;
+    }
+    invalidateReview();
+    setSchedule(result.preference);
+    setFeedback(`Exact review period ${expectedDueOn} ${decision} for this session only.`);
+  }
+  function gapCard(gap: ShoppingGap, key: string): JSX.Element {
+    return <Section key={key} title={CATEGORY_LABEL[gap.category]}>
+      <Text style={styles.body}>{gap.reason}</Text>
+      <Text style={styles.hint}>Review ceiling: CAD {gap.budgetCad.toFixed(2)}</Text>
+      <Text style={styles.label}>Owned wardrobe candidates (verify pairing)</Text>
+      {gap.compatibleItemIds.length ? gap.compatibleItemIds.map((id) => (
+        <Text key={id} style={styles.body}>{itemById.get(id)?.name ?? "Unavailable item"}</Text>
+      )) : <Text style={styles.hint}>No verified pairing in this closet.</Text>}
+    </Section>;
   }
 
   return (
@@ -275,6 +424,7 @@ export function StyleCompanionScreen(): JSX.Element {
             : "Enter a valid occasion, activity, dress code and temperature (−25 to 40°C), and a valid budget in My Style."}</Text> : null}
         </Section>
         <Text style={styles.heading}>Looks from {sampleMode ? "the sample closet" : "your test closet"}</Text>
+        <Text style={styles.hint}>Color swatches are approximate labels, not garment photos.</Text>
         {!outfits.length ? <Section title={extreme ? "Extreme conditions not supported" : "No matching look yet"}>
           <Text style={styles.hint}>{extreme
             ? "The offline metadata heuristics cannot verify protective clothing. Check actual weather and garment ratings."
@@ -286,7 +436,8 @@ export function StyleCompanionScreen(): JSX.Element {
               const item = itemById.get(id);
               return item ? <View key={id} style={styles.lookLine}>
                 <Text style={styles.lookCategory}>{CATEGORY_LABEL[item.category]}</Text>
-                <Text style={styles.lookName}>{item.name} · {item.color}</Text>
+                <View style={styles.swatchRow}><Swatch color={item.color} />
+                  <Text style={styles.lookName}>{item.name} · {item.color}</Text></View>
               </View> : null;
             })}
             <Text style={styles.hint}>{look.reason}</Text>
@@ -302,10 +453,16 @@ export function StyleCompanionScreen(): JSX.Element {
             return <Action key={look.id} title={`Swap ${itemById.get(old)?.name ?? "piece"} for ${itemById.get(replacement)?.name ?? "another piece"}`}
               subtle onPress={() => chooseLook(look)} />;
           }) : <Text style={styles.hint}>No single-piece swap in the compatible looks; choose another complete look above.</Text>}
-          <Action title="Log fictional wear" onPress={logWorn} subtle />
+          <Text style={styles.hint}>Explicitly enter the calendar day worn. No system clock or actual wear is inferred.</Text>
+          <Field label="Wear day (YYYY-MM-DD)" value={wearDay} change={changeWearDay} placeholder="2026-01-08" maxLength={10} />
+          <Action title="Log fictional wear" onPress={() => logWorn(renderedWearGeneration)} subtle />
         </Section> : null}
         {history.length ? <Section title="This session’s test wear history">
-          {history.map((names, index) => <Text key={index} style={styles.body}>{names.join(" + ")}</Text>)}
+          {history.map((record) => <View key={record.day} style={styles.field}>
+            <Text style={styles.label}>{record.day}</Text>
+            <Text style={styles.body}>{record.items.map((item) => item.name).join(" + ")}</Text>
+          </View>)}
+          <Action title="Open wear insights" onPress={() => setTab("My Wardrobe")} subtle />
         </Section> : null}
       </> : null}
 
@@ -315,7 +472,7 @@ export function StyleCompanionScreen(): JSX.Element {
           {wardrobe.length === 0 ? <Text style={styles.body}>Your test closet is empty. Add a piece below or load the sample.</Text> : wardrobe.map((item) => (
             <View key={item.id} style={styles.wardrobeItem}>
               <View style={styles.spaceRow}>
-                <Text style={styles.itemTitle}>{item.name}</Text>
+                <View style={styles.swatchRow}><Swatch color={item.color} /><Text style={styles.itemTitle}>{item.name}</Text></View>
                 <Text style={item.available ? styles.available : styles.warning}>{item.available ? "Available" : "Unavailable"}</Text>
               </View>
               <Text style={styles.hint}>{CATEGORY_LABEL[item.category]} · {item.color} · {WARMTH_LABEL[item.warmth]}</Text>
@@ -336,12 +493,32 @@ export function StyleCompanionScreen(): JSX.Element {
           <Field label="Style / practical tags" value={itemInput.styles} change={(v) => changeItem("styles", v)} placeholder="classic, waterproof, walking" maxLength={240} />
           <Text style={styles.hint}>Use exact tags matching the occasion, activity and dress code; any or all is unrestricted. Use waterproof on weather-ready outerwear/shoes, snow-ready on winter footwear. Add tradition:your label or creator:your label only if you chose that preference.</Text>
           <Field label="Occasion tags" value={itemInput.occasions} change={(v) => changeItem("occasions", v)} placeholder="casual, work, dinner" maxLength={240} />
+          <Field label="Optional acquisition cost (CAD)" value={itemInput.cost} change={(v) => changeItem("cost", v)} placeholder="Unknown if blank" number maxLength={9} />
+          <Text style={styles.hint}>Enter only a known test acquisition cost; never a guessed retail price.</Text>
+          {itemCost === null ? <Text style={styles.warning}>Cost must be CAD 0–100,000 with at most two decimal places, or blank.</Text> : null}
           <View style={styles.row}>
             <Action title={itemInput.available ? "Available" : "Unavailable"} selected={itemInput.available}
               label="Item availability" onPress={() => changeItem("available", !itemInput.available)} />
-            <Action title="Save item" disabled={!itemInput.name.trim() || !itemInput.color.trim()} onPress={saveItem} />
+            <Action title="Save item" disabled={!itemInput.name.trim() || !itemInput.color.trim() || itemCost === null} onPress={saveItem} />
             {editingId !== null ? <Action title="Cancel edit" subtle onPress={() => { setEditingId(null); setItem({ ...BLANK_ITEM }); }} /> : null}
           </View>
+        </Section>
+        <Section title="Wear insights · recorded only">
+          <Text style={styles.hint}>Choose an inclusive test date range. This counts explicit item/day logs, not actual wear frequency. An unlogged item is not evidence of non-use.</Text>
+          <Field label="From day (YYYY-MM-DD)" value={fromDay} change={setFromDay} placeholder="2026-01-01" maxLength={10} />
+          <Field label="To day (YYYY-MM-DD)" value={toDay} change={setToDay} placeholder="2026-01-31" maxLength={10} />
+          {wearSummary ? <>
+            <Text style={styles.body}>{wearSummary.loggedDays} logged days · {wearSummary.totalRecordedItemWears} recorded item wears</Text>
+            <Text style={styles.body}>{wearSummary.unloggedCurrentItemIds.length} current items without a recorded wear in this range</Text>
+            <Text style={styles.hint}>Cost per recorded wear uses typed acquisition cost divided by logged wears in the selected range; unknown costs stay unknown.</Text>
+            {wearSummary.items.map((item) => <View key={item.itemId} style={styles.wardrobeItem}>
+              <Text style={styles.itemTitle}>{item.name}{item.currentlyOwned ? "" : " · no longer in closet"}</Text>
+              <Text style={styles.hint}>{item.recordedWears} recorded wears{item.lastRecordedDay ? ` · last record ${item.lastRecordedDay}` : " · no record in range"}</Text>
+              <Text style={styles.hint}>{item.costPerRecordedWearCad !== null
+                ? `Cost per recorded wear: CAD ${item.costPerRecordedWearCad.toFixed(2)}`
+                : "Cost per recorded wear: Unknown"}</Text>
+            </View>)}
+          </> : <Text style={styles.hint}>Enter two valid dates in order to see the recorded range.</Text>}
         </Section>
       </> : null}
 
@@ -364,20 +541,48 @@ export function StyleCompanionScreen(): JSX.Element {
           {profile ? <Text style={styles.body}>Your review budget: CAD {profile.budgetCad.toFixed(2)}</Text> : <Text style={styles.warning}>Fix the manual budget in My Style.</Text>}
           <Text style={styles.hint}>Use your own clothes first. Any gap budget is only a planning estimate; review suggestions individually, not as a shopping cart.</Text>
         </Section>
+        <Text style={styles.heading}>On-demand gap review</Text>
+        <Text style={styles.hint}>Independent of the optional foreground cadence below.</Text>
         {!ready || gaps.length === 0 ? <Section title={extreme ? "Extreme conditions not supported" : ready ? "No supported gaps" : "Context incomplete"}>
           <Text style={styles.hint}>{extreme
             ? "No purchase guidance for these conditions. Verify actual protective clothing and weather."
             : ready ? "No justified gap was found with your current inputs." : "Enter today’s context and profile budget first."}</Text>
-        </Section> : gaps.map((gap, index) => (
-          <Section key={`${gap.category}-${index}`} title={CATEGORY_LABEL[gap.category]}>
-            <Text style={styles.body}>{gap.reason}</Text>
-            <Text style={styles.hint}>Review ceiling: CAD {gap.budgetCad.toFixed(2)}</Text>
-            <Text style={styles.label}>Owned wardrobe candidates (verify pairing)</Text>
-            {gap.compatibleItemIds.length ? gap.compatibleItemIds.map((id) => (
-              <Text key={id} style={styles.body}>{itemById.get(id)?.name ?? "Unavailable item"}</Text>
-            )) : <Text style={styles.hint}>No verified pairing in this closet.</Text>}
-          </Section>
-        ))}
+        </Section> : gaps.map((gap, index) => gapCard(gap, `immediate-${gap.category}-${index}`))}
+        <Section title="Optional foreground shopping review">
+          <Text style={styles.hint}>Opt in to a manual weekly or monthly review. Dates are supplied by you; no actual notifications, timer, location access, purchases or background work.</Text>
+          <Text style={styles.body}>Active review cadence: {schedule.cadence}</Text>
+          <ChoiceGroup label="Review cadence" values={["off", "weekly", "monthly"] as const} value={cadenceChoice}
+            onChange={changeCadenceChoice} format={(choice) => choice} />
+          {cadenceChoice !== "off" ? <Field label="First review day (YYYY-MM-DD)" value={firstReviewOn}
+            change={changeFirstReviewOn} placeholder="2026-01-01" maxLength={10} /> : null}
+          <Action title="Apply review cadence" onPress={() => applySchedule(renderedReviewGeneration)} />
+          <Field label="Review as-of day (YYYY-MM-DD)" value={reviewAsOf} change={changeReviewDate}
+            placeholder="2026-01-08" maxLength={10} />
+          {cadence.status === "disabled" ? <Text style={styles.hint}>Review is off. No periodic review is shown.</Text>
+            : cadence.status === "invalid" ? <Text style={styles.warning}>Enter a valid as-of day, not before an acknowledged day.</Text>
+            : cadence.status === "scheduled" ? <Text style={styles.body}>{cadence.nextOn
+              ? `Next review: ${cadence.nextOn}` : "No further representable review date."}</Text>
+            : <>
+              <Text style={styles.body}>Review due: {cadence.dueOn}</Text>
+              {cadence.overdue ? <Text style={styles.hint}>Missed reviews coalesce to this latest due period.</Text> : null}
+              {!dueReview || (dueReview.status !== "ready" && dueReview.status !== "no_recommendation")
+                ? <Text style={styles.warning}>Complete supported weather, context and budget first. No due recommendation or acknowledgement.</Text>
+                : <>
+                  {dueReview.status === "ready" ? <Text style={styles.hint}>Current category gaps for this due review; not products or alerts.</Text>
+                    : <Text style={styles.hint}>No validated gap or budget for this due review. This is not proof of a complete wardrobe.</Text>}
+                  <View style={styles.row}>
+                    <Action title="Mark due review reviewed"
+                      onPress={() => acknowledgeReview(renderedReviewGeneration, dueReview.dueOn, "reviewed")} />
+                    <Action title="Dismiss due review"
+                      onPress={() => acknowledgeReview(renderedReviewGeneration, dueReview.dueOn, "dismissed")} subtle />
+                  </View>
+                </>}
+            </>}
+        </Section>
+        {dueReview?.status === "ready" ? <>
+          <Text style={styles.heading}>Due-period category gaps · {dueReview.dueOn}</Text>
+          {dueReview.gaps.map((gap, index) => gapCard(gap, `due-${dueReview.dueOn}-${gap.category}-${index}`))}
+        </> : null}
         <Action title="Return to Today's looks" onPress={() => setTab("Today")} subtle />
       </> : null}
     </ScrollView>
@@ -419,5 +624,7 @@ const styles = StyleSheet.create({
   itemTitle: { color: "#193E36", fontSize: 15, fontWeight: "700", flexShrink: 1 },
   lookLine: { paddingVertical: 7, paddingHorizontal: 9, backgroundColor: "#F3F5ED", borderRadius: 7, gap: 3 },
   lookCategory: { color: "#557067", fontSize: 10, textTransform: "uppercase", fontWeight: "700" },
-  lookName: { color: "#20392F", fontSize: 15, fontWeight: "600" },
+  lookName: { color: "#20392F", fontSize: 15, fontWeight: "600", flexShrink: 1 },
+  swatchRow: { flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 1 },
+  swatch: { width: 18, height: 18, borderRadius: 5, borderWidth: 1, borderColor: "#ABB5A8" },
 });

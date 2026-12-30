@@ -52,3 +52,26 @@ test("web choice buttons expose pressed state alongside native selection", () =>
   assert.match(style, /Platform\.OS === "web" && selected !== undefined \? \{ "aria-pressed": selected \}/);
   assert.match(style, /accessibilityState=\{\{ disabled: !!disabled/);
 });
+
+test("wear logs use explicit days and the selected IDs, guarded against stale input events", () => {
+  assert.match(style, /recordWear\(wardrobe, history, wearDay, chosen\.itemIds\)/);
+  assert.match(style, /expectedGeneration !== wearGeneration\.current/);
+  assert.match(style, /summarizeWear\(wardrobe, history, \{ fromDay, toDay \}, costs\)/);
+  assert.match(style, /not actual wear frequency/);
+  assert.match(style, /An unlogged item is not evidence of non-use/);
+  assert.match(style, /Cost per recorded wear: Unknown/);
+  assert.doesNotMatch(style, /Date\.now\(|new Date\(|setInterval\(|setTimeout\(/);
+});
+
+test("foreground cadence is explicitly applied, due-only, and accepts only the rendered generation and occurrence", () => {
+  assert.match(style, /useState<ShoppingAlertPreference>\(defaultShoppingAlertPreference\)/);
+  assert.match(style, /evaluateDueShoppingReview\(schedule, reviewAsOf, wardrobe, profile, context\)/);
+  assert.match(style, /expectedGeneration !== reviewGeneration\.current/);
+  assert.match(style, /dueReview\.dueOn !== expectedDueOn/);
+  assert.match(style, /acknowledgeShoppingReview\(schedule, reviewAsOf, expectedDueOn, decision\)/);
+  assert.match(style, /schedule\.cadence === cadenceChoice && schedule\.firstReviewOn === firstReviewOn/);
+  assert.match(style, /invalidateStyleInputs\(\);/);
+  assert.match(style, /On-demand gap review/);
+  assert.match(style, /no actual notifications/);
+  assert.doesNotMatch(style, /Notifications|requestPermissionsAsync|setInterval\(/);
+});

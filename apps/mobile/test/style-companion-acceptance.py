@@ -176,6 +176,7 @@ def check(browser, base, width, height, screenshot_dir):
         assert look_cards().count() >= 1
         button("Choose look 1").click()
         text("Look 1 · Chosen").wait_for()
+        fill("Wear day (YYYY-MM-DD)", "2026-01-08")
         button("Log fictional wear").click()
         text("This session’s test wear history").wait_for()
         click_tab("My Wardrobe")
