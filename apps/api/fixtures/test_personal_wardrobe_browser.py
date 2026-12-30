@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from apps.api.fixtures.personal_wardrobe import PersonalWardrobeFixture
 from apps.api.fixtures.personal_wardrobe_browser import (
@@ -182,3 +183,28 @@ def test_relay_only_exact_origin_epoch_routes_and_files_no_traversal(tmp_path):
             )
             repo.rotate_session(a)
             assert request(ep, "GET", path) == (403, {"error": "stale_scope"})
+
+
+def test_sample_creation_through_scoped_relay(tmp_path):
+    root = static_root(tmp_path)
+    with PersonalWardrobeFixture.create(tmp_path) as repo:
+        owner = repo.create_owner()
+        path = PREFIX + "/wardrobe"
+        body = {"sample": "blue-tee", "expectedWardrobeRevision": 0}
+        with serve_browser_fixture(repo, owner, root) as ep:
+            for extra in ({"owner": "other"}, {"item": item()}, {"sample": "unknown"}):
+                assert request(ep, "POST", path, {**body, **extra}) == (
+                    400,
+                    {"error": "invalid_body"},
+                )
+            assert request(ep, "POST", path, body, {VIEW_EPOCH_HEADER: "old"})[0] == 403
+            status, receipt = request(ep, "POST", path, body)
+            assert status == 201
+            key = receipt["item"]["id"]
+            expected = {**item(), "name": "Generated blue tee", "id": key, "revision": 1}
+            assert receipt == {"wardrobeRevision": 1, "item": expected}
+            assert repo.read_sample_png(owner, UUID(key), expected_item_revision=1).startswith(
+                b"\x89PNG"
+            )
+            assert request(ep, "POST", path, body) == (409, {"error": "revision_conflict"})
+            assert request(ep, "GET", path) == (200, {"wardrobeRevision": 1, "items": [expected]})

@@ -191,7 +191,13 @@ def serve_wardrobe_fixture(
                     self._body(required=False)
                     return 200, repo.list_wardrobe(caller)
                 if method == "POST":
-                    data = _fields(self._body(required=True), ("item", "expectedWardrobeRevision"))
+                    body = self._body(required=True)
+                    if type(body) is dict and body.get("sample") == "blue-tee":
+                        data = _fields(body, ("sample", "expectedWardrobeRevision"))
+                        return 201, repo.create_sample_top(
+                            caller, _revision(data["expectedWardrobeRevision"])
+                        )
+                    data = _fields(body, ("item", "expectedWardrobeRevision"))
                     return 201, repo.create_item(
                         caller, data["item"], _revision(data["expectedWardrobeRevision"])
                     )

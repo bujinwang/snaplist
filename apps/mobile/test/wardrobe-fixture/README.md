@@ -46,3 +46,11 @@ This is a test of synthetic HTTP persistence and an isolated web UI, **not**
 production authentication or RLS, secure deletion, deployment, persistence for
 the normal Style screen, actual user consent, native device or real customer
 data-handling evidence.
+
+### Generated image smoke check
+
+With no top in the disposable wardrobe, choose **Create blue tee with private generated PNG**.
+The client posts only the fixed sample name and wardrobe revision. The fixture generates
+the image locally. Confirm the new tee appears after reload. Editing or deleting it
+clears its image. No image download, preview or upload is enabled. Run the API fixture
+relay tests to verify that the stored PNG exists before editing.
