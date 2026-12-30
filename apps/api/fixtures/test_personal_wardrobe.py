@@ -460,3 +460,66 @@ def test_sql_constraints_reject_identity_transfer_tombstone_resurrection_and_era
                 db.execute(sql, params)
     assert repo.export_owner(a)["tombstones"] == [{"id": str(item_id), "revision": 2}]
     assert repo.list_wardrobe(b)["items"] == []
+
+
+def test_sql_rejects_null_identities_and_out_of_range_or_noninteger_metadata(repo):
+    a, b = repo.create_owner(), repo.create_owner()
+    first = make(repo, a)
+    item_id = str(key(first))
+    owner_id = str(a.owner_id)
+    repo.set_profile(a, profile(), 0)
+    before_a, before_b = repo.export_owner(a), repo.export_owner(b)
+    # Check the schema even with foreign_keys OFF (SQLite's default for direct connections).
+    # SQLite's rowid-backed text PKs implicitly permit NULL unless NOT NULL is explicit.
+    with closing(sqlite3.connect(repo.fixture_path)) as db, db:
+        for sql, params in [
+            ("UPDATE fixture_owners SET owner_id=NULL WHERE owner_id=?", (owner_id,)),
+            ("UPDATE fixture_owners SET owner_id=? WHERE owner_id=?", (str(uuid4()), owner_id)),
+            ("UPDATE personal_items SET item_id=NULL WHERE item_id=?", (item_id,)),
+            ("UPDATE personal_items SET owner_id=NULL WHERE item_id=?", (item_id,)),
+            ("UPDATE personal_profiles SET owner_id=NULL WHERE owner_id=?", (owner_id,)),
+            (
+                "INSERT INTO fixture_owners(owner_id,generation,nonce) VALUES (NULL,1,?)",
+                ("a" * 64,),
+            ),
+            (
+                "INSERT INTO personal_items(item_id,owner_id,revision,deleted,payload) "
+                "VALUES (NULL,?,1,0,'{}')",
+                (owner_id,),
+            ),
+            ("INSERT INTO personal_profiles(owner_id,payload) VALUES (NULL,'{}')", ()),
+        ]:
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(sql, params)
+        for table, identity, row_key, columns in [
+            (
+                "fixture_owners",
+                "owner_id",
+                owner_id,
+                [
+                    "generation",
+                    "wardrobe_revision",
+                    "profile_revision",
+                ],
+            ),
+            ("personal_items", "item_id", item_id, ["revision", "deleted"]),
+        ]:
+            for column in columns:
+                for value in (None, "not an integer", b"1", 1.5, -1, module.MAX_REVISION + 1):
+                    with pytest.raises(sqlite3.IntegrityError):
+                        db.execute(
+                            f"UPDATE {table} SET {column}=? WHERE {identity}=?", (value, row_key)
+                        )
+        for sql, params in [
+            ("UPDATE fixture_owners SET generation=0 WHERE owner_id=?", (owner_id,)),
+            ("UPDATE personal_items SET revision=0 WHERE item_id=?", (item_id,)),
+            ("UPDATE personal_items SET deleted=2 WHERE item_id=?", (item_id,)),
+            ("UPDATE fixture_owners SET nonce=? WHERE owner_id=?", (b"a" * 64, owner_id)),
+            ("UPDATE personal_items SET payload=? WHERE item_id=?", (b"{}", item_id)),
+            ("UPDATE personal_profiles SET payload=? WHERE owner_id=?", (b"{}", owner_id)),
+        ]:
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(sql, params)
+    assert repo.export_owner(a) == before_a
+    assert repo.export_owner(b) == before_b
+    assert repo.list_wardrobe(a)["items"] == [first["item"]]

@@ -41,7 +41,10 @@ connection reopen, **not** database process migration, encrypted storage or cras
   permanently nonreusable owner-scoped tombstone (for the lifetime of the fixture).
   A foreign, missing or deleted item ID yields the same not-found result. SQLite PK,
   check constraints and triggers reject duplicate allocation (including replace), ID or
-  owner transfer, tombstone resurrection, and physical item-row deletion. The fixture
+  owner transfer, tombstone resurrection, and physical item-row deletion. All identity
+  columns are explicitly non-null and identity guards are null-safe. Numeric metadata
+  checks require integer storage classes and legal bounds after SQLite affinity
+  conversion; Python entry points separately require exact input types. The fixture
   is not a defense against an arbitrary process with write access to the SQLite file.
 - `get_profile`, `set_profile`, `clear_profile` use a separate monotonically advancing
   profile revision. Clearing absent profile is not silently rewritten. `export_owner`

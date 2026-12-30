@@ -33,20 +33,27 @@ _ITEM_FIELDS = frozenset(
 )
 _PROFILE_FIELDS = frozenset(("preferredColors", "preferredStyles", "avoidColors", "budgetCad"))
 _SENSITIVE_PREFIXES = frozenset(("tradition", "creator", "culture", "religion"))
-_SCHEMA = """
+_SCHEMA = f"""
 CREATE TABLE fixture_owners (
-  owner_id TEXT PRIMARY KEY,
-  generation INTEGER NOT NULL CHECK(generation >= 1),
-  nonce TEXT NOT NULL,
-  wardrobe_revision INTEGER NOT NULL DEFAULT 0 CHECK(wardrobe_revision >= 0),
-  profile_revision INTEGER NOT NULL DEFAULT 0 CHECK(profile_revision >= 0)
+  owner_id TEXT NOT NULL PRIMARY KEY CHECK(typeof(owner_id)='text'),
+  generation INTEGER NOT NULL
+    CHECK(typeof(generation)='integer' AND generation BETWEEN 1 AND {MAX_REVISION}),
+  nonce TEXT NOT NULL CHECK(typeof(nonce)='text' AND length(nonce)=64),
+  wardrobe_revision INTEGER NOT NULL DEFAULT 0
+    CHECK(typeof(wardrobe_revision)='integer' AND wardrobe_revision BETWEEN 0 AND {MAX_REVISION}),
+  profile_revision INTEGER NOT NULL DEFAULT 0
+    CHECK(typeof(profile_revision)='integer' AND profile_revision BETWEEN 0 AND {MAX_REVISION})
 );
+CREATE TRIGGER fixture_owner_identity_immutable BEFORE UPDATE OF owner_id ON fixture_owners
+WHEN NEW.owner_id IS NOT OLD.owner_id
+BEGIN SELECT RAISE(ABORT, 'Fixture owner identity is immutable'); END;
 CREATE TABLE personal_items (
-  item_id TEXT PRIMARY KEY,
-  owner_id TEXT NOT NULL REFERENCES fixture_owners(owner_id),
-  revision INTEGER NOT NULL CHECK(revision >= 1),
-  deleted INTEGER NOT NULL CHECK(deleted IN (0,1)),
-  payload TEXT,
+  item_id TEXT NOT NULL PRIMARY KEY CHECK(typeof(item_id)='text'),
+  owner_id TEXT NOT NULL REFERENCES fixture_owners(owner_id) CHECK(typeof(owner_id)='text'),
+  revision INTEGER NOT NULL
+    CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND {MAX_REVISION}),
+  deleted INTEGER NOT NULL CHECK(typeof(deleted)='integer' AND deleted IN (0,1)),
+  payload TEXT CHECK(payload IS NULL OR typeof(payload)='text'),
   CHECK((deleted=0 AND payload IS NOT NULL) OR (deleted=1 AND payload IS NULL))
 );
 CREATE INDEX owner_items ON personal_items(owner_id, deleted, item_id);
@@ -54,18 +61,19 @@ CREATE TRIGGER item_id_nonreusable BEFORE INSERT ON personal_items
 WHEN EXISTS (SELECT 1 FROM personal_items WHERE item_id=NEW.item_id)
 BEGIN SELECT RAISE(ABORT, 'Fixture item IDs cannot be reused'); END;
 CREATE TRIGGER item_identity_immutable BEFORE UPDATE OF item_id,owner_id ON personal_items
-WHEN NEW.item_id <> OLD.item_id OR NEW.owner_id <> OLD.owner_id
+WHEN NEW.item_id IS NOT OLD.item_id OR NEW.owner_id IS NOT OLD.owner_id
 BEGIN SELECT RAISE(ABORT, 'Fixture item identity is immutable'); END;
 CREATE TRIGGER item_tombstone_final BEFORE UPDATE ON personal_items WHEN OLD.deleted=1
 BEGIN SELECT RAISE(ABORT, 'Fixture item tombstone is final'); END;
 CREATE TRIGGER item_id_retained BEFORE DELETE ON personal_items
 BEGIN SELECT RAISE(ABORT, 'Fixture item IDs must be retained'); END;
 CREATE TABLE personal_profiles (
-  owner_id TEXT PRIMARY KEY REFERENCES fixture_owners(owner_id),
-  payload TEXT NOT NULL
+  owner_id TEXT NOT NULL PRIMARY KEY REFERENCES fixture_owners(owner_id)
+    CHECK(typeof(owner_id)='text'),
+  payload TEXT NOT NULL CHECK(typeof(payload)='text')
 );
 CREATE TRIGGER profile_owner_immutable BEFORE UPDATE OF owner_id ON personal_profiles
-WHEN NEW.owner_id <> OLD.owner_id
+WHEN NEW.owner_id IS NOT OLD.owner_id
 BEGIN SELECT RAISE(ABORT, 'Fixture profile owner is immutable'); END;
 """
 
