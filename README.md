@@ -1,10 +1,13 @@
-# SnapList
+# DayAttire
 
 [![CI](https://github.com/bujinwang/snaplist/actions/workflows/ci.yml/badge.svg)](https://github.com/bujinwang/snaplist/actions/workflows/ci.yml)
 
-SnapList is a personal wardrobe and daily styling companion. It helps people
+DayAttire is a personal wardrobe and daily styling companion. It helps people
 choose what to wear from clothes they already own, based on the occasion,
 activity, weather and their explicitly selected style preferences.
+
+The repository and internal package identifiers still use **SnapList**. DayAttire
+is the customer-facing product name; technical identifiers are unchanged.
 
 ## Product direction
 
@@ -21,9 +24,9 @@ activity, weather and their explicitly selected style preferences.
   checkout, sales listing or automatic purchase.
 
 The wardrobe product is **not a clothing marketplace**. It does not enable
-customers to list or sell clothing through SnapList. The repository still
-contains an earlier seller/listing and
-marketplace-export workflow; it is legacy functionality, not the current
+customers to list or sell clothing through DayAttire's wardrobe experience. The
+repository still contains an earlier seller/listing and marketplace-export
+workflow; it is legacy functionality, not the current
 wardrobe product direction. Its existing contracts remain separate and
 unchanged. See [ADR-012](docs/ADR-012-fashion-companion-boundaries.md) for the
 boundary and [Fashion Companion PRD](docs/FASHION-COMPANION-PRD.md) and
@@ -44,7 +47,7 @@ catalogue examples are fictional, not verified offers.
 The older [seller PRD](docs/PRD.md) and [seller onboarding](docs/ONBOARDING.md)
 describe the retained legacy workflow, not the personal wardrobe roadmap.
 
-> This is a public repository. SnapList carries a deliberate **honesty discipline**: every
+> This is a public repository. The project carries a deliberate **honesty discipline**: every
 > metric in the docs is labelled `MEASURED` / `ASSUMPTION` / `UNMEASURED`, and the telemetry
 > gate prints `GATE NOT EVALUATED — n=0. This is NOT a pass.` on an empty database. Do not quote
 > unmeasured numbers. See [`docs/QA.md`](docs/QA.md) for the full honesty boundary.
