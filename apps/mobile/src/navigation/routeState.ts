@@ -1,5 +1,5 @@
 /** Local navigation state only; no change to the frozen API contract. */
-export type Route = "capture" | "review" | "onmodel" | "export" | "drafts";
+export type Route = "capture" | "review" | "onmodel" | "export" | "drafts" | "style";
 
 export interface NavigationTarget {
   route: Route;

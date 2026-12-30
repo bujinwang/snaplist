@@ -1,0 +1,41 @@
+/** Source guards for this disconnected review surface, not a substitute for browser/device tests. */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const app = source("App.tsx");
+const route = source("src/navigation/routeState.ts");
+const nav = source("src/navigation/NavContext.tsx");
+const style = source("src/screens/StyleCompanion.tsx");
+
+test("the local Style route is opt-in, with the existing seller default and routes retained", () => {
+  assert.match(nav, /route: props\.initial \?\? "capture"/);
+  for (const name of ["capture", "review", "onmodel", "export", "drafts", "style"]) {
+    assert.match(route, new RegExp(`"${name}"`));
+    assert.match(app, new RegExp(`case "${name}":`));
+  }
+  assert.match(app, /ROUTES\.filter\(\(item\) => item\.route !== "style" \|\| canUseLocalStyle\(auth\)\)/);
+  assert.match(app, /case "style":\s*return canUseLocalStyle\(auth\) \? <StyleCompanionScreen key=\{auth\.subject\} \/> : <CaptureScreen \/>/);
+});
+
+test("all configured or partially configured environments and identified subjects fail the Style UI gate", () => {
+  const guard = app.slice(app.indexOf("function canUseLocalStyle"), app.indexOf("function Header"));
+  for (const requirement of [
+    "!hasApi", "!hasSupabase", "!config.supabaseUrl", "!config.supabaseAnonKey",
+    "!config.checkoutSuccessUrl", "!config.checkoutCancelUrl", "auth.ready", "auth.isAnon", "auth.userId !== null",
+  ]) assert.ok(guard.includes(requirement), requirement);
+});
+
+test("manual test wardrobe does not implicitly import seller drafts or call external services", () => {
+  assert.match(style, /useState<WardrobeItem\[\]>\(\[\]\)/);
+  assert.match(style, /Load fictional sample/);
+  assert.match(style, /Start blank test/);
+  assert.match(style, /Use fictional details only/);
+  assert.match(style, /session-only/);
+  assert.doesNotMatch(style, /useDrafts|useAuth|expo-camera|expo-location|expo-calendar|fetch\s*\(|http:\/\/|https:\/\//);
+  assert.match(style, /recommendOutfits\(wardrobe, profile, context\)/);
+  assert.match(style, /recommendShoppingGaps\(wardrobe, profile, context\)/);
+  assert.match(style, /We won't invent an item to complete a look/);
+  assert.match(style, /not catalog products or live prices/);
+});
