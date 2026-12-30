@@ -39,3 +39,11 @@ test("manual test wardrobe does not implicitly import seller drafts or call exte
   assert.match(style, /We won't invent an item to complete a look/);
   assert.match(style, /not catalog products or live prices/);
 });
+
+test("unsupported weather is explicit and shopping candidates do not claim verified pairings", () => {
+  assert.match(style, /parseNumber\(value\.temperature, -25, 40\)/);
+  assert.match(style, /Extreme conditions not supported/);
+  assert.match(style, /Verify actual protective clothing and weather/);
+  assert.match(style, /Owned wardrobe candidates \(verify pairing\)/);
+  assert.doesNotMatch(style, /Works with these owned pieces/);
+});

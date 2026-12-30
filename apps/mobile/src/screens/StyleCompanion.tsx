@@ -67,7 +67,7 @@ function parseNumber(value: string, min: number, max: number): number | null {
   return Number.isFinite(n) && n >= min && n <= max ? n : null;
 }
 function parseContext(value: ContextInput): OutfitContext | null {
-  const temperatureC = parseNumber(value.temperature, -60, 60);
+  const temperatureC = parseNumber(value.temperature, -25, 40);
   if (temperatureC === null || !value.occasion.trim() || !value.activity.trim() || !value.dressCode.trim()) return null;
   return {
     occasion: value.occasion.trim(), activity: value.activity.trim(),
@@ -145,6 +145,8 @@ export function StyleCompanionScreen(): JSX.Element {
 
   const context = useMemo(() => parseContext(contextInput), [contextInput]);
   const profile = useMemo(() => parseProfile(profileInput), [profileInput]);
+  const enteredTemperature = parseNumber(contextInput.temperature, -1000, 1000);
+  const extreme = enteredTemperature !== null && (enteredTemperature < -25 || enteredTemperature > 40);
   const ready = context !== null && profile !== null;
   const outfits: Outfit[] = useMemo(() => context && profile
     ? recommendOutfits(wardrobe, profile, context).slice(0, 3) : [], [wardrobe, profile, context]);
@@ -265,12 +267,16 @@ export function StyleCompanionScreen(): JSX.Element {
           <Field label="Manual temperature (°C)" value={contextInput.temperature} change={(v) => changeContext("temperature", v)} number maxLength={7} />
           <ChoiceGroup label="Precipitation" values={["none", "rain", "snow"] as const} value={contextInput.precipitation}
             onChange={(v) => changeContext("precipitation", v)} format={(v) => v} />
-          {!ready ? <Text style={styles.warning}>Enter a valid occasion, activity, dress code and temperature (−60 to 60°C), and a valid budget in My Style.</Text> : null}
+          {!ready ? <Text style={styles.warning}>{extreme
+            ? "Extreme conditions not supported by this review. Verify actual protective clothing and weather."
+            : "Enter a valid occasion, activity, dress code and temperature (−25 to 40°C), and a valid budget in My Style."}</Text> : null}
         </Section>
         <Text style={styles.heading}>Looks from {sampleMode ? "the sample closet" : "your test closet"}</Text>
-        {!outfits.length ? <Section title="No matching look yet">
-          <Text style={styles.hint}>Add more available pieces or change your context. We won't invent an item to complete a look.</Text>
-          <Action title="Open My Wardrobe" onPress={() => setTab("My Wardrobe")} />
+        {!outfits.length ? <Section title={extreme ? "Extreme conditions not supported" : "No matching look yet"}>
+          <Text style={styles.hint}>{extreme
+            ? "The offline metadata heuristics cannot verify protective clothing. Check actual weather and garment ratings."
+            : "Add more available pieces or change your context. We won't invent an item to complete a look."}</Text>
+          {!extreme ? <Action title="Open My Wardrobe" onPress={() => setTab("My Wardrobe")} /> : null}
         </Section> : outfits.map((look, index) => (
           <Section key={look.id} title={`Look ${index + 1}${chosenId === look.id ? " · Chosen" : ""}`}>
             {look.itemIds.map((id) => {
@@ -355,13 +361,15 @@ export function StyleCompanionScreen(): JSX.Element {
           {profile ? <Text style={styles.body}>Your review budget: CAD {profile.budgetCad.toFixed(2)}</Text> : <Text style={styles.warning}>Fix the manual budget in My Style.</Text>}
           <Text style={styles.hint}>Use your own clothes first. Any gap budget is only a planning estimate; review suggestions individually, not as a shopping cart.</Text>
         </Section>
-        {!ready || gaps.length === 0 ? <Section title={ready ? "No supported gaps" : "Context incomplete"}>
-          <Text style={styles.hint}>{ready ? "No justified gap was found with your current inputs." : "Enter today’s context and profile budget first."}</Text>
+        {!ready || gaps.length === 0 ? <Section title={extreme ? "Extreme conditions not supported" : ready ? "No supported gaps" : "Context incomplete"}>
+          <Text style={styles.hint}>{extreme
+            ? "No purchase guidance for these conditions. Verify actual protective clothing and weather."
+            : ready ? "No justified gap was found with your current inputs." : "Enter today’s context and profile budget first."}</Text>
         </Section> : gaps.map((gap, index) => (
           <Section key={`${gap.category}-${index}`} title={CATEGORY_LABEL[gap.category]}>
             <Text style={styles.body}>{gap.reason}</Text>
             <Text style={styles.hint}>Review ceiling: CAD {gap.budgetCad.toFixed(2)}</Text>
-            <Text style={styles.label}>Works with these owned pieces</Text>
+            <Text style={styles.label}>Owned wardrobe candidates (verify pairing)</Text>
             {gap.compatibleItemIds.length ? gap.compatibleItemIds.map((id) => (
               <Text key={id} style={styles.body}>{itemById.get(id)?.name ?? "Unavailable item"}</Text>
             )) : <Text style={styles.hint}>No verified pairing in this closet.</Text>}
