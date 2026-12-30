@@ -11,8 +11,15 @@ const ANY_VALUES = new Set(["", "any", "none", "no preference", "all"]);
 
 const normalize = (value: string): string => value.trim().toLowerCase();
 const lexicalCompare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-const isStrings = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every((entry) => typeof entry === "string");
+function isStrings(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  // every/map skip holes, but spreading a sparse tag array produces undefined.
+  // Treat an absent slot (including inherited data) as malformed, not as a tag.
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.prototype.hasOwnProperty.call(value, i) || typeof value[i] !== "string") return false;
+  }
+  return true;
+}
 const isNonempty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const isCategory = (value: unknown): value is Category =>
   typeof value === "string" && CATEGORIES.some((category) => category === value);
@@ -227,6 +234,48 @@ export function recommendOutfits(wardrobe: readonly WardrobeItem[], profile: Sty
   return ranked;
 }
 
+/** Use the numeric input's decimal spelling, not binary multiplication rounded down by accident. */
+function budgetLimitCents(value: number): number | null {
+  if (!Number.isFinite(value) || value < 0.01) return null;
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(String(value));
+  if (!match || match[1] === undefined) return null;
+  const whole = Number(match[1]);
+  // A fractional cent is not spendable; truncate rather than round the budget upwards.
+  const fraction = Number((match[2] ?? "").padEnd(2, "0").slice(0, 2));
+  const cents = whole * 100 + fraction;
+  return Number.isSafeInteger(whole) && Number.isSafeInteger(cents) && cents > 0 ? cents : null;
+}
+
+/** Rank core base clothing first, then shoes/layers, then optional extras. */
+function compatibilityPriority(category: Category): number {
+  if (category === "top" || category === "bottom" || category === "dress") return 0;
+  if (category === "outerwear" || category === "shoes") return 1;
+  return 2;
+}
+
+/**
+ * Allocate only whole cents. The public local contract uses CAD numbers, so even
+ * an IEEE-754 addition (e.g. 0.10 + 0.10 + 0.10) must not report a number over
+ * the supplied cap. Conservatively leave an extra cent unallocated if needed.
+ */
+function allocateBudget(value: number, count: number): number[] | null {
+  const limit = budgetLimitCents(value);
+  if (limit === null || count < 1) return null;
+  const each = Math.floor(limit / count);
+  if (each < 1 || each * count > limit) return null;
+  const cents = Array<number>(count).fill(each);
+  const displaySum = () => cents.reduce((sum, amount) => sum + amount / 100, 0);
+  // Bounded rounding guard: if even conservative cent amounts can't satisfy both
+  // representations, abstain instead of silently exceeding the explicit budget.
+  for (let attempts = 0; attempts < 4 && displaySum() > value; attempts++) {
+    const last = cents[count - 1];
+    if (last === undefined || last <= 1) return null;
+    cents[count - 1] = last - 1;
+  }
+  if (displaySum() > value) return null;
+  return cents.map((amount) => amount / 100);
+}
+
 /**
  * A shopping gap is a missing required slot in the entered context, not a retailer
  * recommendation, a product search, an actual price or permission to buy. An absent optional
@@ -249,14 +298,22 @@ export function recommendShoppingGaps(wardrobe: readonly WardrobeItem[], profile
   if (normalizedContext.requiredOuterwear && byCategory.outerwear.length === 0) missing.push("outerwear");
   if (byCategory.shoes.length === 0) missing.push("shoes");
   if (missing.length === 0) return [];
-  const budgetShareCents = Math.floor((preferences.budgetCad * 100) / missing.length);
-  if (!Number.isSafeInteger(budgetShareCents) || budgetShareCents <= 0) return [];
-  const compatibleItemIds = qualifying.sort((a, b) => b.itemScore - a.itemScore || lexicalCompare(a.item.id, b.item.id))
+  const allocations = allocateBudget(preferences.budgetCad, missing.length);
+  if (!allocations) return [];
+  const compatibleItemIds = qualifying.sort((a, b) =>
+    compatibilityPriority(a.item.category) - compatibilityPriority(b.item.category)
+    || b.itemScore - a.itemScore || lexicalCompare(a.item.id, b.item.id))
     .slice(0, MAX_GAP_COMPATIBLE_ITEMS).map(({ item }) => item.id);
-  return missing.map((category) => ({
-    category,
-    reason: `No available ${category} with recorded metadata meeting the entered weather and dress-code rules. Check unrecorded or unavailable items first. Listed wardrobe candidates meet entered rules; verify actual pairing. This is a potential category gap, not a product or price recommendation.`,
-    budgetCad: budgetShareCents / 100,
-    compatibleItemIds: [...compatibleItemIds],
-  }));
+  const gaps: ShoppingGap[] = [];
+  for (const [index, category] of missing.entries()) {
+    const budgetCad = allocations[index];
+    if (budgetCad === undefined) return [];
+    gaps.push({
+      category,
+      reason: `No available ${category} with recorded metadata meeting the entered weather and dress-code rules. Check unrecorded or unavailable items first. Listed wardrobe candidates meet entered rules; verify actual pairing. This is a potential category gap, not a product or price recommendation.`,
+      budgetCad,
+      compatibleItemIds: [...compatibleItemIds],
+    });
+  }
+  return gaps;
 }

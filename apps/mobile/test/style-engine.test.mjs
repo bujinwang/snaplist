@@ -218,3 +218,46 @@ test("malformed context/profile cannot be interpreted as valid input", () => {
   assert.deepEqual(recommendShoppingGaps(basic, null, mild), []);
   assert.deepEqual(recommendOutfits(null, profile, mild), []);
 });
+
+test("sparse tag arrays in item or profile are malformed, not missing values to trim", () => {
+  const sparse = new Array(2);
+  sparse[1] = "business";
+  const malformed = item("sparse", "top", { styles: sparse });
+  assert.deepEqual(recommendOutfits([...basic, malformed], profile, mild), recommendOutfits(basic, profile, mild));
+  assert.deepEqual(recommendOutfits([...basic.filter((entry) => entry.category !== "top"), malformed], profile, mild), []);
+  assert.deepEqual(recommendOutfits(basic, { ...profile, preferredStyles: sparse }, mild), []);
+  assert.deepEqual(recommendShoppingGaps(basic, { ...profile, traditions: sparse }, mild), []);
+  const sparseOccasion = item("sparse-occasion", "top", { occasions: sparse });
+  assert.deepEqual(recommendOutfits([...basic, sparseOccasion], profile, mild), recommendOutfits(basic, profile, mild));
+});
+
+test("compatibility cap reserves qualified base clothing before high-score optional extras", () => {
+  const top = item("base-top", "top", { occasions: [] });
+  const wardrobe = [top, ...Array.from({ length: 12 }, (_, i) =>
+    item(`bag-${i}`, "bag", { color: "navy", styles: ["business", "minimal"] })),
+  ...Array.from({ length: 12 }, (_, i) =>
+    item(`accessory-${i}`, "accessory", { color: "navy", styles: ["business", "minimal"] }))];
+  const gaps = recommendShoppingGaps(wardrobe, profile, mild);
+  assert.deepEqual(gaps.map(({ category }) => category), ["bottom", "shoes"]);
+  for (const gap of gaps) {
+    assert.equal(gap.compatibleItemIds.length, 8);
+    assert.equal(gap.compatibleItemIds[0], top.id);
+  }
+  assert.deepEqual(gaps, recommendShoppingGaps([...wardrobe].reverse(), profile, mild));
+});
+
+test("decimal cent budget is conservative even when binary addition rounds upward", () => {
+  const threeGaps = [item("top", "top")];
+  const context = { ...mild, temperatureC: 2, precipitation: "rain" };
+  for (const budgetCad of [0.3, 0.29, 0.299, 0.09, 1.01, 99.99]) {
+    const gaps = recommendShoppingGaps(threeGaps, { ...profile, budgetCad }, context);
+    assert.equal(gaps.length, 3);
+    const displayedSum = gaps.reduce((sum, gap) => sum + gap.budgetCad, 0);
+    assert.ok(displayedSum <= budgetCad, `${displayedSum} exceeds ${budgetCad}`);
+    assert.ok(gaps.every((gap) => gap.budgetCad > 0 && Number(gap.budgetCad.toFixed(2)) === gap.budgetCad));
+  }
+  const singleGap = basic.filter((entry) => entry.category !== "shoes");
+  assert.equal(recommendShoppingGaps(singleGap, { ...profile, budgetCad: 0.29 }, mild)[0].budgetCad, 0.29);
+  assert.equal(recommendShoppingGaps(singleGap, { ...profile, budgetCad: 0.299 }, mild)[0].budgetCad, 0.29);
+  assert.deepEqual(recommendShoppingGaps(threeGaps, { ...profile, budgetCad: 1e30 }, context), []);
+});
