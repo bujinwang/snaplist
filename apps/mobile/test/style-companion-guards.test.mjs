@@ -75,3 +75,33 @@ test("foreground cadence is explicitly applied, due-only, and accepts only the r
   assert.match(style, /no actual notifications/);
   assert.doesNotMatch(style, /Notifications|requestPermissionsAsync|setInterval\(/);
 });
+
+test("travel is manually dated and rewear is explicit; results reflect the active wardrobe", () => {
+  assert.match(style, /useState<TravelEvent\[\]>\(\[\]\)/);
+  assert.match(style, /const \[allowRewear, setAllowRewear\] = useState\(false\)/);
+  assert.match(style, /planTravelOutfits\(wardrobe, profile, travelEvents, \{ allowRewear \}\)/);
+  assert.match(style, /validManualDay\(travelDay\)/);
+  assert.match(style, /setTravelEvents\(\[\]\)/);
+  assert.match(style, /No itinerary, forecast, calendar, clock or booking is accessed/);
+  assert.match(style, /not a complete packing checklist/);
+});
+
+test("discover uses explicit session-only references, resets the library and retains original context/profile", () => {
+  assert.match(style, /useState<StyleReference\[\]>\(\[\]\)/);
+  assert.match(style, /createStyleReference\(/);
+  assert.match(style, /upsertStyleReference\(references, draft\)/);
+  assert.match(style, /previewStyleReference\(selectedReference, wardrobe, profile, context\)/);
+  assert.match(style, /setReferences\(\[\]\)/);
+  assert.match(style, /no identity, public fashion facts, endorsement or media are inferred/);
+  assert.match(style, /Color swatches are approximate labels, not garment photos/);
+});
+
+test("fictional catalog remains explicit sample-only and recomputes gaps without mutating wardrobe", () => {
+  assert.match(style, /const \[catalogEnabled, setCatalogEnabled\] = useState\(false\)/);
+  assert.match(style, /sampleMode && catalogEnabled && context && profile/);
+  assert.match(style, /previewCatalogMatches\(fictionalCatalog\(\), catalogCriteria\(catalogInput\), catalogAsOf, wardrobe, profile, context\)/);
+  assert.match(style, /setCatalogEnabled\(false\)/);
+  assert.match(style, /No mock offers are matched against manual closets/);
+  assert.match(style, /Cannot be added to a look or purchased here/);
+  assert.match(style, /not a verified price or stock/);
+});
