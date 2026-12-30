@@ -5,7 +5,7 @@
  */
 import React, { useMemo, useState } from "react";
 import {
-  Pressable, ScrollView, StyleSheet, Text, TextInput, View,
+  Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View,
 } from "react-native";
 import { recommendOutfits, recommendShoppingGaps } from "../style/engine";
 import type { Category, Outfit, OutfitContext, ShoppingGap, StyleProfile, WardrobeItem } from "../style/types";
@@ -89,8 +89,11 @@ function itemToInput(item: WardrobeItem): ItemInput {
 function Action({ title, onPress, selected, disabled, subtle = false, label }: {
   title: string; onPress: () => void; selected?: boolean; disabled?: boolean; subtle?: boolean; label?: string;
 }): JSX.Element {
+  // React Native Web 0.19 ignores accessibilityState.selected for buttons.
+  // Expose pressed state explicitly to web AT while native keeps selected state.
+  const webState = Platform.OS === "web" && selected !== undefined ? { "aria-pressed": selected } : {};
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={label ?? title}
+    <Pressable {...webState} accessibilityRole="button" accessibilityLabel={label ?? title}
       accessibilityState={{ disabled: !!disabled, ...(selected === undefined ? {} : { selected }) }}
       disabled={disabled} onPress={onPress}
       style={({ pressed }) => [styles.action, (subtle || selected === false) && styles.secondary,

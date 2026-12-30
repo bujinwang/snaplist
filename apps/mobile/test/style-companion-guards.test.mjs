@@ -47,3 +47,8 @@ test("unsupported weather is explicit and shopping candidates do not claim verif
   assert.match(style, /Owned wardrobe candidates \(verify pairing\)/);
   assert.doesNotMatch(style, /Works with these owned pieces/);
 });
+
+test("web choice buttons expose pressed state alongside native selection", () => {
+  assert.match(style, /Platform\.OS === "web" && selected !== undefined \? \{ "aria-pressed": selected \}/);
+  assert.match(style, /accessibilityState=\{\{ disabled: !!disabled/);
+});
