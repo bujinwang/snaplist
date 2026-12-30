@@ -103,17 +103,27 @@ function uniqueRecords<T extends { id: string }>(v: unknown, predicate: (x: unkn
   }
   return true;
 }
+// The aggregate increments once for every item create/update/delete. Subtract
+// instead of summing untrusted revisions (which could overflow a safe integer).
+function remainingRevision(total: number, records: readonly { revision: number }[]): number {
+  for (const r of records) {
+    if (r.revision > total) return -1;
+    total -= r.revision;
+  }
+  return total;
+}
 function wardrobe(v: unknown): v is FixtureWardrobe {
   const r = rec(v, ["wardrobeRevision", "items"]);
   return !!r && rev(r.wardrobeRevision) && uniqueRecords(r.items, item)
-    && r.items.every(i => i.revision <= (r.wardrobeRevision as number));
+    && remainingRevision(r.wardrobeRevision, r.items) >= 0;
 }
 function exported(v: unknown): v is FixtureExport {
   const r = rec(v, ["fixtureOnly", "wardrobeRevision", "items", "tombstones", "profileRevision", "profile"]);
   return !!r && r.fixtureOnly === true && wardrobe({ wardrobeRevision: r.wardrobeRevision, items: r.items })
     && profile({ profileRevision: r.profileRevision, profile: r.profile }) && uniqueRecords(r.items, item)
     && uniqueRecords(r.tombstones, deleted) && r.items.length + r.tombstones.length <= 5000
-    && r.tombstones.every(t => t.revision <= (r.wardrobeRevision as number) && !(r.items as FixtureItem[]).some(i => t.id === i.id));
+    && r.tombstones.every(t => !(r.items as FixtureItem[]).some(i => t.id === i.id))
+    && remainingRevision(remainingRevision(r.wardrobeRevision as number, r.items), r.tombstones) === 0;
 }
 function samePayload(actual: FixtureItem, wanted: FixtureItemInput): boolean {
   return ITEM_KEYS.every(k => JSON.stringify(actual[k as keyof FixtureItemInput]) === JSON.stringify(wanted[k as keyof FixtureItemInput]));
@@ -135,7 +145,10 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
   const needsReload = { wardrobe: false, profile: false };
   let knownProfile: FixtureProfile | null = null;
   let fullRevision: number | null = null;
-  const tombstones = new Set<string>();
+  // A missing previously active ID in a newer complete list proves at least
+  // one further change; only a delete receipt or complete export confirms its
+  // exact final revision. Confirmed tombstones are immutable.
+  const tombstones = new Map<string, { revision: number; confirmed: boolean }>();
   const fingerprint = (v: FixtureItem) => JSON.stringify([v.id, v.revision, ...ITEM_KEYS.map(k => v[k as keyof FixtureItemInput])]);
   const priorRevision = (id: string) => items.get(id)?.revision ?? 0;
   function acceptItem(v: FixtureItem): boolean {
@@ -172,10 +185,22 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
   }
   function rememberFullWardrobe(v: FixtureWardrobe): void {
     const present = new Set(v.items.map(i => i.id));
-    for (const id of items.keys()) if (!present.has(id)) tombstones.add(id);
+    for (const id of items.keys()) if (!present.has(id) && !tombstones.has(id)) {
+      tombstones.set(id, { revision: priorRevision(id) + 1, confirmed: false });
+    }
     rememberWardrobe(v);
     fullRevision = v.wardrobeRevision;
     needsReload.wardrobe = false;
+  }
+  function acceptTombstones(v: FixtureExport): boolean {
+    const incoming = new Map(v.tombstones.map(t => [t.id, t.revision]));
+    for (const [id, prior] of tombstones) {
+      const revision = incoming.get(id);
+      if (revision === undefined || revision < prior.revision || (prior.confirmed && revision !== prior.revision)) return false;
+    }
+    const active = new Set(v.items.map(i => i.id));
+    for (const id of items.keys()) if (!active.has(id) && !incoming.has(id)) return false;
+    return v.tombstones.every(t => t.revision > priorRevision(t.id));
   }
   function request<T>(method: string, path: string, body: unknown, successStatus: number,
     accept: (data: unknown) => data is T, remember?: (value: T) => void): Promise<FixtureResult<T>> {
@@ -197,7 +222,11 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
           method, body: bodyText, headers: { [EPOCH_HEADER]: opts.epoch, ...(write ? { "Content-Type": "application/json" } : {}) },
           credentials: "omit", mode: "same-origin", redirect: "error", cache: "no-store",
         });
-        if (!active() || response.headers.get(EPOCH_HEADER) !== opts.epoch) return fail("stale");
+        if (!active()) return fail("stale");
+        // Wrong/missing relay epoch while this view is still current leaves the
+        // write outcome uncertain, so a further mutation needs a scoped reload.
+        if (response.headers.get(EPOCH_HEADER) !== opts.epoch)
+          return failure(write ? "reload_required" : "stale");
         if (response.redirected || (response.url && response.url !== origin + PREFIX + path)
             || response.headers.get("Content-Type") !== "application/json; charset=utf-8")
           return failure(write ? "reload_required" : "invalid");
@@ -241,7 +270,7 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
         }, v => rememberWardrobe({ wardrobeRevision: v.wardrobeRevision, items: [v.item] }));
     },
     updateItem: (id, payload, expected, expectedItem) => {
-      if (!isId(id) || !itemPayload(payload) || !rev(expected) || !rev(expectedItem, 1)) return invalid();
+      if (!isId(id) || !itemPayload(payload) || !rev(expected) || !rev(expectedItem, 1) || expectedItem > expected) return invalid();
       if (expected < wardrobeRevision || expectedItem < priorRevision(id)) return conflict();
       const wanted = JSON.parse(JSON.stringify(payload)) as FixtureItemInput;
       return request("PUT", "/wardrobe/" + id, { item: wanted, expectedWardrobeRevision: expected, expectedItemRevision: expectedItem }, 200,
@@ -249,19 +278,19 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
           const r = rec(v, ["wardrobeRevision", "item"]);
           return !!r && rev(r.wardrobeRevision) && nextRev(r.wardrobeRevision, expected)
             && r.wardrobeRevision >= wardrobeRevision && item(r.item) && r.item.id === id
-            && nextRev(r.item.revision, expectedItem) && acceptItem(r.item) && samePayload(r.item, wanted);
+            && nextRev(r.item.revision, expectedItem) && r.item.revision <= r.wardrobeRevision && acceptItem(r.item) && samePayload(r.item, wanted);
         }, v => rememberWardrobe({ wardrobeRevision: v.wardrobeRevision, items: [v.item] }));
     },
     deleteItem: (id, expected, expectedItem) => {
-      if (!isId(id) || !rev(expected) || !rev(expectedItem, 1)) return invalid();
+      if (!isId(id) || !rev(expected) || !rev(expectedItem, 1) || expectedItem > expected) return invalid();
       if (expected < wardrobeRevision || expectedItem < priorRevision(id)) return conflict();
       return request("DELETE", "/wardrobe/" + id, { expectedWardrobeRevision: expected, expectedItemRevision: expectedItem }, 200,
         (v): v is FixtureDeletion => {
           const r = rec(v, ["wardrobeRevision", "deleted"]);
           return !!r && rev(r.wardrobeRevision) && nextRev(r.wardrobeRevision, expected)
             && r.wardrobeRevision >= wardrobeRevision && deleted(r.deleted) && r.deleted.id === id
-            && nextRev(r.deleted.revision, expectedItem) && !tombstones.has(id);
-        }, v => { wardrobeRevision = v.wardrobeRevision; tombstones.add(id); });
+            && nextRev(r.deleted.revision, expectedItem) && r.deleted.revision <= r.wardrobeRevision && !tombstones.has(id);
+        }, v => { wardrobeRevision = v.wardrobeRevision; tombstones.set(id, { revision: v.deleted.revision, confirmed: true }); });
     },
     getProfile: () => request("GET", "/profile", undefined, 200,
       (v): v is FixtureProfile => profile(v) && acceptProfile(v), rememberProfile),
@@ -283,8 +312,8 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
     },
     exportWardrobe: () => request("GET", "/export", undefined, 200,
       (v): v is FixtureExport => exported(v) && acceptWardrobe(v) && acceptProfile(v)
-        && v.tombstones.every(t => t.revision >= priorRevision(t.id)), v => {
-          rememberFullWardrobe(v); rememberProfile(v); for (const t of v.tombstones) tombstones.add(t.id);
+        && acceptTombstones(v), v => {
+          rememberFullWardrobe(v); rememberProfile(v); for (const t of v.tombstones) tombstones.set(t.id, { revision: t.revision, confirmed: true });
         }),
   };
 }

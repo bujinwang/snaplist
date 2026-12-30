@@ -174,3 +174,96 @@ test("serialized operations snapshot payload once, do not issue queued write aft
   assert.deepEqual(await second,fail("stale"));
   assert.equal(h.calls.length,1);
 });
+
+test("active view wrong or missing response epoch blocks write until correct scoped reload", async () => {
+  for (const wrong of [
+    row(201,{wardrobeRevision:1,item},OTHER),
+    new Response(JSON.stringify({wardrobeRevision:1,item}), {
+      status:201, headers:{"Content-Type":"application/json; charset=utf-8"},
+    }),
+  ]) {
+    const h = harness([
+      wrong,
+      row(200,{wardrobeRevision:1,items:[item]},OTHER),
+      row(200,{wardrobeRevision:1,items:[item]}),
+      row(201,{wardrobeRevision:2,item:{...item,id:ID2}}),
+    ]);
+    assert.deepEqual(await h.client.createItem(input,0),fail("reload_required"));
+    assert.deepEqual(await h.client.createItem(input,0),fail("reload_required"));
+    assert.equal(h.calls.length,1);
+    assert.deepEqual(await h.client.listWardrobe(),fail("stale"));
+    assert.deepEqual(await h.client.createItem(input,0),fail("reload_required"));
+    assert.equal(h.calls.length,2);
+    assert.ok((await h.client.listWardrobe()).ok);
+    assert.ok((await h.client.createItem(input,1)).ok);
+    assert.equal(h.calls.length,4);
+  }
+});
+
+test("impossible aggregate-to-item revision expectations or success receipts are refused", async () => {
+  const h = harness([
+    row(200,{wardrobeRevision:2,item:{...item,revision:3}}),
+    row(200,{wardrobeRevision:1,items:[item]}),
+    row(200,{wardrobeRevision:2,deleted:{id:ID,revision:3}}),
+  ]);
+  assert.deepEqual(await h.client.updateItem(ID,input,1,2),fail("invalid"));
+  assert.deepEqual(await h.client.deleteItem(ID,1,2),fail("invalid"));
+  assert.equal(h.calls.length,0);
+  assert.deepEqual(await h.client.updateItem(ID,input,1,1),fail("reload_required"));
+  assert.ok((await h.client.listWardrobe()).ok);
+  assert.deepEqual(await h.client.deleteItem(ID,1,1),fail("reload_required"));
+  assert.equal(h.calls.length,3);
+});
+
+test("complete export retains immutable confirmed tombstones and inferred deletion revision floor", async () => {
+  const initial = {...item,revision:2};
+  const snapshot = (revision,tombstones) => ({fixtureOnly:true,wardrobeRevision:revision,items:[],tombstones,profileRevision:0,profile:null});
+  const h = harness([
+    row(200,{wardrobeRevision:2,items:[initial]}),
+    row(200,{wardrobeRevision:3,deleted:{id:ID,revision:3}}),
+    row(200,snapshot(3,[{id:ID2,revision:3}])),
+    row(200,snapshot(4,[{id:ID,revision:2},{id:ID2,revision:2}])),
+    row(200,snapshot(4,[{id:ID,revision:4}])),
+    row(200,snapshot(3,[{id:ID,revision:3}])),
+    row(200,snapshot(4,[{id:ID2,revision:4}])),
+    row(200,snapshot(3,[{id:ID,revision:3}])),
+  ]);
+  assert.ok((await h.client.listWardrobe()).ok);
+  assert.ok((await h.client.deleteItem(ID,2,2)).ok);
+  for (let i=0;i<3;i++) assert.deepEqual(await h.client.exportWardrobe(),fail("invalid"));
+  assert.ok((await h.client.exportWardrobe()).ok);
+  assert.deepEqual(await h.client.exportWardrobe(),fail("invalid"));
+  assert.ok((await h.client.exportWardrobe()).ok);
+
+  const inferred = harness([
+    row(200,{wardrobeRevision:2,items:[initial]}),
+    row(200,{wardrobeRevision:3,items:[]}),
+    row(200,snapshot(3,[])),
+    row(200,snapshot(3,[{id:ID,revision:2}])),
+    row(200,snapshot(3,[{id:ID,revision:3}])),
+    row(200,snapshot(4,[{id:ID,revision:4}])),
+  ]);
+  assert.ok((await inferred.client.listWardrobe()).ok);
+  assert.ok((await inferred.client.listWardrobe()).ok);
+  assert.deepEqual(await inferred.client.exportWardrobe(),fail("invalid"));
+  assert.deepEqual(await inferred.client.exportWardrobe(),fail("invalid"));
+  assert.ok((await inferred.client.exportWardrobe()).ok);
+  assert.deepEqual(await inferred.client.exportWardrobe(),fail("invalid"));
+});
+
+
+test("aggregate revisions account for all export rows and known removed IDs", async () => {
+  const exportValue = (rev,items,tombstones)=>({fixtureOnly:true,wardrobeRevision:rev,items,tombstones,profileRevision:0,profile:null});
+  const h = harness([
+    row(200,{wardrobeRevision:1,items:[item,{...item,id:ID2}]}), // sum exceeds owner revision
+    row(200,{wardrobeRevision:1,items:[item]}),
+    row(200,exportValue(2,[],[{id:ID2,revision:2}])), // valid sum but lost known active ID
+    row(200,exportValue(3,[],[{id:ID,revision:2}])), // impossible owner aggregate
+    row(200,exportValue(2,[],[{id:ID,revision:2}])),
+  ]);
+  assert.deepEqual(await h.client.listWardrobe(),fail("invalid"));
+  assert.ok((await h.client.listWardrobe()).ok);
+  assert.deepEqual(await h.client.exportWardrobe(),fail("invalid"));
+  assert.deepEqual(await h.client.exportWardrobe(),fail("invalid"));
+  assert.ok((await h.client.exportWardrobe()).ok);
+});
