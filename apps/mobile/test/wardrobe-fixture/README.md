@@ -51,6 +51,9 @@ data-handling evidence.
 
 With no top in the disposable wardrobe, choose **Create blue tee with private generated PNG**.
 The client posts only the fixed sample name and wardrobe revision. The fixture generates
-the image locally. Confirm the new tee appears after reload. Editing or deleting it
-clears its image. No image download, preview or upload is enabled. Run the API fixture
-relay tests to verify that the stored PNG exists before editing.
+the image locally. Choose **Preview generated tee** to request the private PNG for
+the current item revision. Check that **Hide preview** removes it, then preview again
+and reload the workspace. The preview should be closed. Editing or deleting the tee
+clears the stored image. The isolated DayAttire fixture has no upload or sharing action.
+The browser receives image bytes on demand. Closing a preview cannot revoke bytes
+already delivered, and a server session change is checked on the next request.

@@ -280,3 +280,44 @@ test("sample request sends only the preset and revision and checks the exact rec
   assert.deepEqual(await bad.client.createSampleTop(0), fail("reload_required"));
   assert.equal(bad.calls.length, 1);
 });
+
+test("private preview rejects unknown items, mismatched receipts and stale views", async () => {
+  const list = () => row(200, { wardrobeRevision: 1, items: [item] });
+  const preview = { id: ID, revision: 1, png: "https://example.invalid" };
+  const h = harness([list(), row(200, preview), row(200, preview, OTHER)]);
+  assert.deepEqual(await h.client.previewSample(ID, 1), fail("conflict"));
+  assert.equal(h.calls.length, 0);
+  await h.client.listWardrobe();
+  assert.deepEqual(await h.client.previewSample(ID, 2), fail("conflict"));
+  assert.deepEqual(await h.client.previewSample(ID, 1), fail("invalid"));
+  assert.deepEqual(await h.client.previewSample(ID, 1), fail("stale"));
+  assert.equal(h.calls[1][1].cache, "no-store");
+  assert.equal(h.calls[1][1].method, "GET");
+  assert.ok(h.calls[1][0].endsWith("/wardrobe/" + ID + "/preview/1"));
+});
+
+test("preview requires browser decode and rechecks scope after decoding", async (t) => {
+  // A truncated fixture with the expected 64x64 header and IEND but no pixels.
+  const png = btoa(atob("iVBORw0KGgoAAAANSUhEUgAAAEAAAABA") + "IEND\xaeB\x60\x82");
+  const responses = () => [row(200, { wardrobeRevision: 1, items: [item] }),
+    row(200, { id: ID, revision: 1, png })];
+  const original = Object.getOwnPropertyDescriptor(globalThis, "Image");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "Image", original);
+    else delete globalThis.Image;
+  });
+  let decode;
+  globalThis.Image = class {
+    naturalWidth = 64;
+    naturalHeight = 64;
+    async decode() { return decode(); }
+  };
+  const h = harness(responses());
+  await h.client.listWardrobe();
+  decode = () => { throw Error("undecodable"); };
+  assert.deepEqual(await h.client.previewSample(ID, 1), fail("invalid"));
+  const switched = harness(responses());
+  await switched.client.listWardrobe();
+  decode = () => switched.setEpoch(OTHER);
+  assert.deepEqual(await switched.client.previewSample(ID, 1), fail("stale"));
+});

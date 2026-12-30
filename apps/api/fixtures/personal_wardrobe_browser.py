@@ -132,6 +132,7 @@ def serve_browser_fixture(
                     if _ITEM.fullmatch(path) or path == "/profile"
                     else ("GET",)
                     if path == "/export"
+                    or re.fullmatch(_ITEM.pattern + r"/preview/[1-9][0-9]{0,15}", path)
                     else ()
                 )
                 if not methods:

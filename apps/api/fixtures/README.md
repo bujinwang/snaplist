@@ -219,7 +219,10 @@ with TemporaryDirectory() as root, PersonalWardrobeFixture.create(Path(root)) as
 This opt-in Python fixture generates one fixed blue shirt illustration (64×64 RGB PNG,
 8 KiB cap) and stores it in the same transaction and row as the new item. No uploads,
 paths, seller assets, URLs or device photo permissions. Manual creation remains image-free.
-The existing metadata export, browser relay and mobile contract never include image bytes.
+List, item, mutation and export responses remain metadata-only. The isolated relay allows
+GET `/wardrobe/{id}/preview/{revision}` with the current view epoch. Only the owner can
+read an active sample. The response contains id, revision and a base64 PNG verified
+against the fixed generator. No public link, upload or production route is provided.
 Read each sample separately with a current synthetic session and matching item revision.
 Any item edit or deletion clears its image atomically. Rotation rejects the old session
 but preserves access for the new session. Previously returned bytes cannot be recalled.

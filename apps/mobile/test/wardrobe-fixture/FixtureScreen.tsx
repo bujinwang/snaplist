@@ -4,7 +4,7 @@
  * personal inputs. The shared recommendation engine sees server-read owned IDs only.
  */
 import React, { useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { recommendOutfits } from "../../src/style/engine";
 import type { OutfitContext, StyleProfile, WardrobeItem } from "../../src/style/types";
 import type { createWardrobeFixtureClient, FixtureDeletion, FixtureItemMutation,
@@ -66,6 +66,7 @@ export function FixtureScreen({ client, isScopeCurrent }: {
   client: FixtureClient; isScopeCurrent: () => boolean;
 }): JSX.Element {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [preview, setPreview] = useState<{ id: string; revision: number; png: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("Workspace not loaded. No stored record is shown.");
   const active = useRef(false);
@@ -101,8 +102,29 @@ export function FixtureScreen({ client, isScopeCurrent }: {
     setSnapshot(next);
     return true;
   }
+  async function showPreview(id: string, revision: number): Promise<void> {
+    if (inFlight.current || !active.current) return;
+    const token = ++generation.current;
+    inFlight.current = true;
+    setBusy(true);
+    setPreview(null);
+    try {
+      if (!isScopeCurrent()) { fail(token, "stale"); return; }
+      const result = await client.previewSample(id, revision);
+      if (!isCurrent(token)) return;
+      if (!isScopeCurrent()) { fail(token, "stale"); return; }
+      if (!result.ok) { fail(token, result.reason); return; }
+      setPreview(result.value);
+      setFeedback("Private generated preview loaded.");
+    } catch {
+      fail(token, "unavailable");
+    } finally {
+      if (isCurrent(token)) { inFlight.current = false; setBusy(false); }
+    }
+  }
   async function run(action?: () => Promise<FixtureResult<Receipt>>): Promise<void> {
     if (inFlight.current || !active.current) return;
+    setPreview(null);
     inFlight.current = true;
     const token = ++generation.current;
     setBusy(true);
@@ -139,7 +161,7 @@ export function FixtureScreen({ client, isScopeCurrent }: {
   const looks = profile === null ? [] : recommendOutfits(wardrobe, profile, context).slice(0, 3);
   return <ScrollView style={styles.container} contentContainerStyle={styles.content}>
     <View style={styles.hero}>
-      <Text style={styles.kicker}>SNAPLIST · DISPOSABLE HTTP FIXTURE</Text>
+      <Text style={styles.kicker}>DayAttire · DISPOSABLE HTTP FIXTURE</Text>
       <Text style={styles.heroTitle}>Fictional wardrobe workspace</Text>
       <Text style={styles.heroNote}>Isolated browser test only. Generated sample controls, no real personal records, seller import, live account, real photos, notifications, checkout or external provider. SQLite fixture storage exists only for this test run.</Text>
     </View>
@@ -160,11 +182,21 @@ export function FixtureScreen({ client, isScopeCurrent }: {
         <Action title="Create blue tee with private generated PNG"
           disabled={busy || wardrobe.some((owned) => owned.category === "top")}
           onPress={() => { void run(() => client.createSampleTop(snapshot.wardrobe.wardrobeRevision)); }} />
-        <Text style={styles.hint}>The image stays on the local fixture server. Editing or deleting the tee clears it.</Text>
+        <Text style={styles.hint}>Preview the generated image on demand. Editing or deleting the tee clears it.</Text>
         <View style={styles.row}>{sampleItems.map((item) => <Action key={item.name} title={`Create ${item.name}`}
           disabled={busy || wardrobe.some((owned) => owned.category === item.category)}
           onPress={() => { void run(() => client.createItem(item, snapshot.wardrobe.wardrobeRevision)); }} />)}</View>
         {snapshot.wardrobe.items.map((item) => <View key={item.id} style={styles.item}>
+          {item.name === "Generated blue tee" && item.revision === 1 && (
+            preview && preview.id === item.id && preview.revision === item.revision && isScopeCurrent()
+              ? <View>
+                  <Image accessibilityLabel="Generated blue tee" style={{ width: 128, height: 128 }}
+                    source={{ uri: "data:image/png;base64," + preview.png }} />
+                  <Action title="Hide preview" disabled={busy} onPress={() => setPreview(null)} />
+                </View>
+              : <Action title="Preview generated tee" disabled={busy}
+                  onPress={() => { void showPreview(item.id, item.revision); }} />
+          )}
           <Text style={styles.itemName}>{item.name}</Text>
           <Text style={styles.body}>{item.category} · {item.color} · {item.available ? "Available" : "Unavailable"}</Text>
           <Text style={styles.hint}>Item revision: {item.revision}</Text>
