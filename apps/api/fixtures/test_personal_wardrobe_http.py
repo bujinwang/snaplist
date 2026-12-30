@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
-from apps.api.fixtures.personal_wardrobe import FixtureDenied, PersonalWardrobeFixture
+from apps.api.fixtures.personal_wardrobe import (
+    FixtureDenied,
+    FixtureNotFound,
+    PersonalWardrobeFixture,
+)
 from apps.api.fixtures.personal_wardrobe_http import FixtureEndpoint, serve_wardrobe_fixture
 
 
@@ -360,3 +364,45 @@ def test_noncanonical_leading_slashes_are_not_normalized_into_mutation_routes(re
                 "profile": None,
             },
         )
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_sample_png_metadata_and_http_invalidation(repo, method):
+    """Only a committed owner mutation may clear the private generated image."""
+    owner, other = repo.create_owner(), repo.create_owner()
+    sample = repo.create_sample_top(owner, 0)["item"]
+    item_id = UUID(sample["id"])
+    png = repo.read_sample_png(owner, item_id, expected_item_revision=1)
+    path = "/wardrobe/" + sample["id"]
+    expected = {**shirt("Generated blue tee"), "id": sample["id"], "revision": 1}
+    wardrobe = {"wardrobeRevision": 1, "items": [expected]}
+    mutation = {"expectedWardrobeRevision": 1, "expectedItemRevision": 1}
+    if method == "PUT":
+        mutation["item"] = shirt("Updated synthetic top")
+
+    with serve_wardrobe_fixture(repo, owner) as ep, serve_wardrobe_fixture(repo, other) as foreign:
+        assert request(ep, "GET", path) == (200, expected)
+        assert request(ep, "GET", "/wardrobe") == (200, wardrobe)
+        assert request(ep, "GET", "/export") == (
+            200,
+            {
+                **wardrobe,
+                "fixtureOnly": True,
+                "tombstones": [],
+                "profileRevision": 0,
+                "profile": None,
+            },
+        )
+        assert request(ep, "GET", path + "/photo") == (404, {"error": "not_found"})
+        assert request(foreign, method, path, mutation) == (404, {"error": "not_found"})
+        stale = {**mutation, "expectedItemRevision": 2}
+        assert request(ep, method, path, stale) == (409, {"error": "revision_conflict"})
+        assert repo.read_sample_png(owner, item_id, expected_item_revision=1) == png
+
+        result = {"id": sample["id"], "revision": 2}
+        receipt = (
+            {"item": {**mutation["item"], **result}} if method == "PUT" else {"deleted": result}
+        )
+        assert request(ep, method, path, mutation) == (200, {"wardrobeRevision": 2, **receipt})
+        with pytest.raises(FixtureNotFound):
+            repo.read_sample_png(owner, item_id, expected_item_revision=2)
