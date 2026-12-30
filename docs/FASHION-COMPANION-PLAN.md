@@ -131,6 +131,27 @@ Two independent FC2/FC6 foundation contracts are added without wiring them into 
 
 Next gates: verify real identity/account separation and approved persistence lifecycle
 (including wear history), then integrate scoped intake only through those reviewed
-boundaries. Travel/packing, broader outfit planning and creator inspiration, real
-context and wardrobe assets, reviewed product evidence, scheduled delivery and
-commercial readiness remain separate work. All launch holds in §5 remain in effect.
+boundaries. Broader outfit planning and packing beyond the local event capsule,
+reviewed inspiration sources, real context and wardrobe assets, reviewed product evidence,
+scheduled delivery and commercial readiness remain separate work. All launch holds in §5 remain in effect.
+
+### Discover and Travel local increment
+
+The local Style surface now includes an editable session-only inspiration library:
+explicit user-entered fictional reference traits and optional descriptive creator,
+culture and tradition labels. A bounded match uses current owned and available
+wardrobe metadata, the manually entered Today context and hard profile exclusions.
+Each candidate shows matched/unmatched traits, and unsupported or unmatched inputs
+abstain rather than fabricate a look. Labels are not identity or endorsement evidence.
+The visual outfit board uses labeled color swatches and expandable matching rationale;
+it is not a product image, actual garment photo, fit prediction or virtual try-on.
+
+Travel supports multiple dated events (including multiple events on one day) with
+manual event/activity/dress/weather context and explicit garment reuse preference.
+Suggestions show per-event owned outfits or no-match reasons and a deduplicated list
+of selected owned pieces. This bounded capsule heuristic is not a guarantee of
+minimum luggage, complete packing, laundering, hygiene or real weather protection.
+Travel and reference state reset with the local closet. Neither sends alerts, accesses
+calendars or clocks, imports media, looks up creators or cultures, purchases products
+or books travel. Actual local browser acceptance is separate from native-device and
+real-user release evidence; identity, consent and persistence gates still apply.
