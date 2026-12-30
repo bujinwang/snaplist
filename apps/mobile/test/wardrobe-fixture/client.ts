@@ -274,13 +274,29 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
       if (!isId(id) || !rev(revision, 1)) return invalid();
       const current = () => !needsReload.wardrobe && !tombstones.has(id) && priorRevision(id) === revision;
       if (!current()) return conflict();
-      return request("GET", "/wardrobe/" + id + "/preview/" + revision, undefined, 200,
+      return request<SamplePreview>("GET", "/wardrobe/" + id + "/preview/" + revision, undefined, 200,
         (v): v is SamplePreview => {
           const r = rec(v, ["id", "revision", "png"]);
           if (!current() || !r || r.id !== id || r.revision !== revision || typeof r.png !== "string"
               || r.png.length > 10924 || !r.png.startsWith("iVBORw0KGgoAAAANSUhEUgAAAEAAAABA")) return false;
           const bytes = atob(r.png);
           return bytes.length <= 8192 && btoa(bytes) === r.png && bytes.endsWith("IEND\xaeB\x60\x82");
+        }).then(async (result): Promise<FixtureResult<SamplePreview>> => {
+          if (!result.ok) return result;
+          if (!active()) return fail("stale");
+          if (!current()) return conflict();
+          // A plausible PNG header and trailer do not prove the browser can render it.
+          if (typeof Image === "undefined") return fail("unavailable");
+          const image = new Image();
+          image.src = "data:image/png;base64," + result.value.png;
+          try {
+            await image.decode();
+          } catch {
+            return fail(active() ? "invalid" : "stale");
+          }
+          if (!active()) return fail("stale");
+          if (!current()) return conflict();
+          return image.naturalWidth === 64 && image.naturalHeight === 64 ? result : fail("invalid");
         });
     },
     listWardrobe: () => request("GET", "/wardrobe", undefined, 200,
