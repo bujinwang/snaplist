@@ -171,3 +171,25 @@ closets cannot enable this panel; disabling/resetting clears its criteria and da
 The existing on-demand category gaps and optional foreground cadence remain
 independent. Real catalog providers, rights, suitability, pricing/stock accuracy,
 commerce and scheduled delivery still require separate reviewed release gates.
+
+### Scoped HTTP fixture vertical slice
+
+A distinct browser-test entry under
+[`apps/mobile/test/wardrobe-fixture`](../apps/mobile/test/wardrobe-fixture/README.md)
+exercises the disposable personal wardrobe through actual loopback HTTP and SQLite.
+Generated garment/profile controls require an explicit workspace load. Create,
+edit, availability and delete operate on exact server-issued IDs and revisions;
+the UI discards stale snapshots and confirms mutation receipts against a coherent
+server readback. The same shared style engine previews only actual server-read
+active owned items and the saved fictional profile. Browser reload starts
+unloaded and an explicit read restores the fixture data. Synthetic concurrent
+edits, rotated scope and separate owner boundaries fail closed.
+
+This is a connected **test-only** persistence milestone, not persisted normal
+Style data. The runner injects a public test view epoch, holds private fixture
+capabilities server-side and creates/removes its own disposable database.
+The normal app entry, seller routes, package main and provider configuration
+remain unchanged; no test endpoint is mounted by production. Real authentication,
+authorization/RLS, durable production schema and migration, privacy/consent,
+retention/secure deletion, native-device and live-service verification are still
+release holds.
