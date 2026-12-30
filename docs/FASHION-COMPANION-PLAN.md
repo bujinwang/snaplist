@@ -193,3 +193,93 @@ remain unchanged; no test endpoint is mounted by production. Real authentication
 authorization/RLS, durable production schema and migration, privacy/consent,
 retention/secure deletion, native-device and live-service verification are still
 release holds.
+
+### Production-candidate foundations (unmounted)
+
+The local feature set covers manual Wardrobe and profile, Today owned-look
+suggestions, choices/swaps, dated wear feedback and utilization, Shop Smarter
+category gaps and optional foreground cadence, sample-only catalog examples,
+explicit Discover references and multi-event Travel capsules. Existing seller
+capture/review/export remains separate; the pure wardrobe intake contract does
+not yet expose a live seller-to-wardrobe or reverse resale action. Synthetic
+browser workflows and the connected fixture above are development proof, not
+a finished production service. Normal Style remains session-only.
+
+Two independently reviewed foundations extend that proof:
+
+- [Postgres candidate](../infra/candidates/personal_wardrobe/README.md):
+  separate private owner and item records, dedicated limited definer role,
+  forced row-level scope, coherent own export, exact optimistic revisions,
+  bounded inputs and immutable payload-free tombstones. The candidate is
+  **outside** production migrations; no API route, service credentials or
+  production schema change is included. The disposable PostgreSQL test uses
+  generated data, a local subject shim, no host exposure, and verifies
+  scope/grants, concurrent revision conflict, rollback and seller isolation.
+  Such evidence is not verified live Supabase authentication, account erasure,
+  physical deletion from backups, or real migration readiness.
+- `apps/mobile/src/style/aiStyleBoundary.ts`: optional local model-ranking
+  preparation consumes only complete, rule-qualified owned looks. The
+  hypothetical request schema exposes ephemeral slots and matched fixed
+  color/style traits only; no raw item ID, owner, photo, free text, culture,
+  creator, weather/calendar or other context. Disabled/no-signal produces no
+  payload; returned ordering can only select valid current slots and must
+  pass consent, exact snapshot and caller-generation freshness checks.
+  Invalid or stale responses fall back to deterministic current looks.
+  No model, transport, UI opt-in, provider permission or external request
+  is enabled. Provider integration must route replies to their original
+  pending request and invalidate on identity, data and consent changes.
+
+**Evidence recorded for this milestone.** Integrated source baseline
+`4d8704c4f4085f2f6ccd657e655eb4e32643608e`; independently reviewed additions
+`7bdd2b358602fb59e197cc4675acd2e96420581c` (unmounted SQL candidate) and
+`35d288a9b99777dbebea60e529973e9c96f684db` (model boundary). The combined tree
+was exported into a fresh scratch checkout with cached dependencies:
+mobile `tsc --noEmit` passed and `node --test test/*.test.mjs` passed **370/370**;
+shared TypeScript check/build and `node --test dist/test/*.test.js` passed
+**81/81**; `python -m ruff check --no-cache .` passed; the dedicated
+`python -m pytest --confcutdir=apps/api/fixtures apps/api/fixtures -o addopts='' -q`
+passed **21/21**, including actual scoped disposable loopback HTTP and SQLite
+fixture checks. The dedicated prior browser fixture acceptance and local Style
+browser journeys are separate evidence as above, not rerun by these candidate
+checks. The SQL candidate's exact isolated runner was verified independently
+before cherry-pick; its bytes are unchanged. The runner is not a default CI
+migration. This milestone does not assert fresh hosted CI, native device,
+production authentication or live-provider test success.
+
+**Remaining release gates, in dependency order:**
+
+1. Decide authenticated personal identity, subject mapping and session revocation;
+   independently test production-candidate grants/RLS, verified gateway and
+   account-switch fencing in an approved disposable project. Review and approve
+   actual migration/rollback, rate/size limits and transport contract before
+   mounting anything. Normal app data must not share seller ownership or use
+   local-dev subjects/service-role impersonation.
+2. Approve purpose-specific personal-data and media lifecycle: explicit consent,
+   sensitive free-text minimization, protected storage, export, account deletion,
+   retention/backup/derived-data deletion, audit and access review. Test
+   per-owner media authorization, provenance, denial, expired links and
+   revoked access before real photos, asset copying or resale publication.
+3. Review optional provider rights, terms, privacy, proven data minimization,
+   cost/rate controls and independently measurable quality. Weather/location
+   and calendar permissions require explicit choices and manual fallback;
+   creator/tradition references must remain user-selected and never inferred.
+   No model dispatch until provider, scope and transmission are approved; test
+   invalid/stale/denied responses and no-data paths before customer rollout.
+4. Real catalog integration needs substantiated product/price/stock/size,
+   freshness and affiliate disclosure, with no invented availability or
+   automatic buying. Cadence notifications need explicit delivery consent,
+   correct local date/time zone, opt-out/revocation, deduplication and tested
+   device delivery; current user-driven foreground review is not background
+   scheduling. Billing/entitlement, commerce, and seller bridge each require
+   separate reviewed contracts and authorization.
+5. Verify actual native iOS/Android user journeys, permission refusal, device
+   persistence and reset, accessibility, offline/reconnect, account switch,
+   notifications and real-data rights enforcement in a separately approved
+   environment. Measure recommendation quality, resource costs and observed
+   reliability; complete independent privacy, security and legal review,
+   operational monitoring/rollback and explicit release approval. A passing
+   synthetic browser workflow or unmounted policy test cannot substitute.
+
+These are production-candidate foundations for the full companion, not
+authorization to connect accounts, collect real data, enable models or
+retail services, schedule deliveries, charge money or launch.
