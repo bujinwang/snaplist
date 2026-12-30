@@ -99,3 +99,38 @@ authorization, measured quality/cost, account/notification unsubscribe, commerce
 billing/entitlement review, and user launch approval. No real data, provider calls, shopping,
 payment, notifications, publication or production deployment during the local development
 increments. No calendar/location/photo permission request as a shortcut to demonstrating UI.
+
+## 6. Integrated local milestone and readiness boundary
+
+The initial Style surface now supplies a complete **local test journey**, rather than a
+seller-only MVP: manually entered wardrobe and profile, Today suggestions grounded in
+owned available items and manual context, explicit choice/swap, dated wear logging and
+date-range utilization, optional user-entered cost per recorded wear, and on-demand
+shopping category gaps. An optional weekly/monthly foreground review uses user-entered
+dates and exact-period acknowledgement/dismissal. Off by default, it does not schedule
+notifications or fetch a clock, forecast, calendar, product, availability or price.
+Unlogged days are not evidence of non-wear. Color swatches are metadata, not garment photos.
+
+The routine work is covered by actual isolated desktop/mobile-width browser journeys,
+including the unchanged seller flow, and pure domain tests. This is not native-device,
+real-customer, notification-delivery or persistence evidence. Style entries and wear
+history remain session-only; explicit fictional sample and manual entry reset each other.
+No external service request is part of this development journey.
+
+Two independent FC2/FC6 foundation contracts are added without wiring them into runtime:
+
+- [Disposable personal wardrobe SQLite fixture](../apps/api/fixtures/README.md): owner
+  capability, revision conflicts, lifecycle/tombstones, profile, export and rollback
+  tested using generated data only. It is neither a mounted API nor a production
+  database contract, and does not establish authentication, RLS or secure erase.
+- `apps/mobile/src/style/wardrobeIntake.ts`: pure, mock-only, explicit selection and
+  preview contract for a bounded seller-draft-to-personal-wardrobe intake. It is not
+  connected to the historical seller draft queue; no implicit import or mutation,
+  asset movement, background job or account access is enabled. The reverse wardrobe
+  resale/export direction still requires its own reviewed contract.
+
+Next gates: verify real identity/account separation and approved persistence lifecycle
+(including wear history), then integrate scoped intake only through those reviewed
+boundaries. Travel/packing, broader outfit planning and creator inspiration, real
+context and wardrobe assets, reviewed product evidence, scheduled delivery and
+commercial readiness remain separate work. All launch holds in §5 remain in effect.
