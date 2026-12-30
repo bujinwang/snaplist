@@ -280,3 +280,18 @@ test("sample request sends only the preset and revision and checks the exact rec
   assert.deepEqual(await bad.client.createSampleTop(0), fail("reload_required"));
   assert.equal(bad.calls.length, 1);
 });
+
+test("private preview rejects unknown items, mismatched receipts and stale views", async () => {
+  const list = () => row(200, { wardrobeRevision: 1, items: [item] });
+  const preview = { id: ID, revision: 1, png: "https://example.invalid" };
+  const h = harness([list(), row(200, preview), row(200, preview, OTHER)]);
+  assert.deepEqual(await h.client.previewSample(ID, 1), fail("conflict"));
+  assert.equal(h.calls.length, 0);
+  await h.client.listWardrobe();
+  assert.deepEqual(await h.client.previewSample(ID, 2), fail("conflict"));
+  assert.deepEqual(await h.client.previewSample(ID, 1), fail("invalid"));
+  assert.deepEqual(await h.client.previewSample(ID, 1), fail("stale"));
+  assert.equal(h.calls[1][1].cache, "no-store");
+  assert.equal(h.calls[1][1].method, "GET");
+  assert.ok(h.calls[1][0].endsWith("/wardrobe/" + ID + "/preview/1"));
+});

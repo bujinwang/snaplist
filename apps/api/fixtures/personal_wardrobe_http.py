@@ -8,6 +8,7 @@ database path or provider. No server starts at import or from ambient settings.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections.abc import Iterator
@@ -186,6 +187,20 @@ def serve_wardrobe_fixture(
             self._fence()
             method = self.command
             item_match = _ITEM_PATH.fullmatch(self.path)
+            preview = re.fullmatch(_ITEM_PATH.pattern + r"/preview/([1-9][0-9]{0,15})", self.path)
+            if preview:
+                if method != "GET":
+                    raise _RequestFailure(405, "method_not_allowed")
+                self._body(required=False)
+                revision = _revision(int(preview[2]), 1)
+                png = repo.read_sample_png(
+                    caller, UUID(preview[1]), expected_item_revision=revision
+                )
+                return 200, {
+                    "id": preview[1],
+                    "revision": revision,
+                    "png": base64.b64encode(png).decode("ascii"),
+                }
             if self.path == "/wardrobe":
                 if method == "GET":
                     self._body(required=False)

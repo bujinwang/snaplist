@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
@@ -208,3 +209,34 @@ def test_sample_creation_through_scoped_relay(tmp_path):
             )
             assert request(ep, "POST", path, body) == (409, {"error": "revision_conflict"})
             assert request(ep, "GET", path) == (200, {"wardrobeRevision": 1, "items": [expected]})
+
+
+def test_private_preview_requires_current_owner_session_and_revision(tmp_path):
+    root = static_root(tmp_path)
+    with PersonalWardrobeFixture.create(tmp_path) as repo:
+        owner, other = repo.create_owner(), repo.create_owner()
+        key = repo.create_sample_top(owner, 0)["item"]["id"]
+        path = PREFIX + "/wardrobe/" + key + "/preview/"
+        png = repo.read_sample_png(owner, UUID(key), expected_item_revision=1)
+        with (
+            serve_browser_fixture(repo, owner, root) as ep,
+            serve_browser_fixture(repo, other, root) as foreign,
+        ):
+            assert request(ep, "GET", path + "1") == (
+                200,
+                {"id": key, "revision": 1, "png": base64.b64encode(png).decode("ascii")},
+            )
+            assert request(foreign, "GET", path + "1") == (404, {"error": "not_found"})
+            assert request(ep, "GET", path + "1", headers={VIEW_EPOCH_HEADER: "old"})[0] == 403
+            assert request(ep, "GET", path + "2")[0] == 409
+            assert request(ep, "GET", path + "01")[0] == 404
+            assert request(ep, "POST", path + "1", {})[0] == 405
+            current = repo.rotate_session(owner)
+            assert request(ep, "GET", path + "1")[0] == 403
+        with serve_browser_fixture(repo, current, root) as ep:
+            assert request(ep, "GET", path + "1")[0] == 200
+            repo.update_item(
+                current, UUID(key), item(), expected_wardrobe_revision=1, expected_item_revision=1
+            )
+            for revision in ("1", "2"):
+                assert request(ep, "GET", path + revision) == (404, {"error": "not_found"})

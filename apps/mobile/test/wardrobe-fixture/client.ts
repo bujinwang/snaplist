@@ -15,7 +15,9 @@ export type FixtureExport = FixtureWardrobe & FixtureProfile & {
 };
 export type FixtureFailure = "stale" | "conflict" | "invalid" | "unavailable" | "not_found" | "reload_required";
 export type FixtureResult<T> = { ok: true; value: T } | { ok: false; reason: FixtureFailure };
+type SamplePreview = { id: string; revision: number; png: string };
 export interface WardrobeFixtureClient {
+  previewSample(id: string, revision: number): Promise<FixtureResult<SamplePreview>>;
   listWardrobe(): Promise<FixtureResult<FixtureWardrobe>>;
   getItem(id: string): Promise<FixtureResult<FixtureItem>>;
   createSampleTop(expectedWardrobeRevision: number): Promise<FixtureResult<FixtureItemMutation>>;
@@ -268,6 +270,19 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
         }, v => rememberWardrobe({ wardrobeRevision: v.wardrobeRevision, items: [v.item] }));
   }
   return {
+    previewSample: (id, revision) => {
+      if (!isId(id) || !rev(revision, 1)) return invalid();
+      const current = () => !needsReload.wardrobe && !tombstones.has(id) && priorRevision(id) === revision;
+      if (!current()) return conflict();
+      return request("GET", "/wardrobe/" + id + "/preview/" + revision, undefined, 200,
+        (v): v is SamplePreview => {
+          const r = rec(v, ["id", "revision", "png"]);
+          if (!current() || !r || r.id !== id || r.revision !== revision || typeof r.png !== "string"
+              || r.png.length > 10924 || !r.png.startsWith("iVBORw0KGgoAAAANSUhEUgAAAEAAAABA")) return false;
+          const bytes = atob(r.png);
+          return bytes.length <= 8192 && btoa(bytes) === r.png && bytes.endsWith("IEND\xaeB\x60\x82");
+        });
+    },
     listWardrobe: () => request("GET", "/wardrobe", undefined, 200,
       (v): v is FixtureWardrobe => wardrobe(v) && acceptWardrobe(v), rememberFullWardrobe),
     getItem: id => !isId(id) ? invalid() : request("GET", "/wardrobe/" + id, undefined, 200,

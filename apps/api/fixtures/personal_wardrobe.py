@@ -475,6 +475,9 @@ class PersonalWardrobeFixture:
             if row["generated_png"] is None:
                 raise FixtureNotFound("Fixture item not found.")
             self._check_revision(row["revision"], expected_item_revision, 1)
+            # Only the known synthetic illustration can cross the preview boundary.
+            if row["generated_png"] != _generated_top_png():
+                raise _invalid()
             return row["generated_png"]
 
         return self._transaction(operation)
