@@ -523,3 +523,44 @@ def test_sql_rejects_null_identities_and_out_of_range_or_noninteger_metadata(rep
     assert repo.export_owner(a) == before_a
     assert repo.export_owner(b) == before_b
     assert repo.list_wardrobe(a)["items"] == [first["item"]]
+
+
+def test_generated_png_scope_and_session(repo):
+    alice, bob = repo.create_owner(), repo.create_owner()
+    sample = repo.create_sample_top(alice, 0)
+    item_id = UUID(sample["item"]["id"])
+    png = repo.read_sample_png(alice, item_id, expected_item_revision=1)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(png) <= 8192
+    assert repo.export_owner(alice)["items"] == [sample["item"]]
+    assert repo.export_owner(bob)["items"] == []
+    for target in (item_id, uuid4()):
+        with pytest.raises(FixtureNotFound, match="Fixture item not found"):
+            repo.read_sample_png(bob, target, expected_item_revision=2)
+    with pytest.raises(FixtureConflict):
+        repo.read_sample_png(alice, item_id, expected_item_revision=2)
+    current = repo.rotate_session(alice)
+    with pytest.raises(FixtureDenied):
+        repo.read_sample_png(alice, item_id, expected_item_revision=1)
+    with pytest.raises(FixtureDenied):
+        repo.create_sample_top(alice, 1)
+    with pytest.raises(FixtureConflict):
+        repo.create_sample_top(current, 0)
+    assert repo.read_sample_png(current, item_id, expected_item_revision=1) == png
+    assert repo.list_wardrobe(current)["wardrobeRevision"] == 1
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_generated_png_invalidation(repo, delete):
+    owner = repo.create_owner()
+    item_id = UUID(repo.create_sample_top(owner, 0)["item"]["id"])
+    revisions = dict(expected_wardrobe_revision=1, expected_item_revision=1)
+    if delete:
+        repo.delete_item(owner, item_id, **revisions)
+    else:
+        repo.update_item(owner, item_id, item(), **revisions)
+    for revision in (1, 2):
+        with pytest.raises(FixtureNotFound):
+            repo.read_sample_png(owner, item_id, expected_item_revision=revision)
+    with closing(sqlite3.connect(repo.fixture_path)) as db:
+        assert db.execute("SELECT generated_png FROM personal_items").fetchone() == (None,)
