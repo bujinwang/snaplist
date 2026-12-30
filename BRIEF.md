@@ -1,5 +1,13 @@
 # SnapList — Company Brief (read before any work)
 
+> **Scope note (2026-12-29):** This is the historical seller brief. It remains authoritative
+> for the existing resale flow and frozen contracts. The new personal wardrobe/fashion
+> companion is governed by [Fashion Companion PRD](docs/FASHION-COMPANION-PRD.md),
+> [ADR-012](docs/ADR-012-fashion-companion-boundaries.md) and
+> [Fashion Companion plan](docs/FASHION-COMPANION-PLAN.md). Its expressly approved scope
+> supersedes the seller-only stylist/closet exclusions below for that new domain only.
+> No production or billing activation is implied.
+
 ## Mission
 Ship a paid tool for **resale sellers** (eBay / Poshmark / Depop / Vinted) that turns a phone photo of a
 garment into a listing-ready asset pack:

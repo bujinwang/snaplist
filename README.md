@@ -5,8 +5,15 @@
 SnapList helps sellers turn a garment photo into a marketplace-ready listing: shoot one
 flat-lay, get it prettified and auto-attributed, optionally virtual-try-on, and export to
 marketplaces (eBay / Poshmark / Vinted) with Stripe-billed, quota-tracked usage. The
-authoritative product definition lives in [`docs/PRD.md`](docs/PRD.md); the 90-second
-first-run experience is specified in [`docs/ONBOARDING.md`](docs/ONBOARDING.md).
+authoritative seller product definition lives in [`docs/PRD.md`](docs/PRD.md); the 90-second
+seller first-run experience is specified in [`docs/ONBOARDING.md`](docs/ONBOARDING.md).
+
+The personal wardrobe and styling companion is an additional product direction, specified
+in [Fashion Companion PRD](docs/FASHION-COMPANION-PRD.md) and its
+[engineering plan](docs/FASHION-COMPANION-PLAN.md). It is distinct from seller stock and
+does not change the seller contracts. See
+[ADR-012](docs/ADR-012-fashion-companion-boundaries.md) for isolation and release gates.
+These documents state requirements, not current feature availability.
 
 > This is a public repository. SnapList carries a deliberate **honesty discipline**: every
 > metric in the docs is labelled `MEASURED` / `ASSUMPTION` / `UNMEASURED`, and the telemetry

@@ -21,7 +21,8 @@ import { DraftsScreen } from "./src/screens/Drafts";
 import { ExportScreen } from "./src/screens/Export";
 import { OnModelScreen } from "./src/screens/OnModel";
 import { ReviewScreen } from "./src/screens/Review";
-import { hasApi } from "./src/lib/env";
+import { StyleCompanionScreen } from "./src/screens/StyleCompanion";
+import { config, hasApi, hasSupabase } from "./src/lib/env";
 import { planName } from "./src/lib/quota";
 
 const ROUTES: ReadonlyArray<{ route: Route; label: string }> = [
@@ -30,7 +31,14 @@ const ROUTES: ReadonlyArray<{ route: Route; label: string }> = [
   { route: "onmodel", label: "On-model" },
   { route: "export", label: "Export" },
   { route: "drafts", label: "Drafts" },
+  { route: "style", label: "Style" },
 ];
+
+/** No wardrobe preferences can enter configured, partially configured, or identified sessions. */
+function canUseLocalStyle(auth: ReturnType<typeof useAuth>): boolean {
+  return !hasApi && !hasSupabase && !config.supabaseUrl && !config.supabaseAnonKey &&
+    !config.checkoutSuccessUrl && !config.checkoutCancelUrl && auth.ready && auth.isAnon && auth.userId !== null;
+}
 
 function Header(): JSX.Element {
   const nav = useNav();
@@ -50,7 +58,7 @@ function Header(): JSX.Element {
       </View>
 
       <View style={styles.nav}>
-        {ROUTES.map((item) => {
+        {ROUTES.filter((item) => item.route !== "style" || canUseLocalStyle(auth)).map((item) => {
           const active = nav.route === item.route;
           return (
             <Pressable
@@ -93,6 +101,7 @@ function Header(): JSX.Element {
 
 function CurrentScreen(): JSX.Element {
   const nav = useNav();
+  const auth = useAuth();
   switch (nav.route) {
     case "capture":
       return <CaptureScreen />;
@@ -104,6 +113,8 @@ function CurrentScreen(): JSX.Element {
       return <ExportScreen />;
     case "drafts":
       return <DraftsScreen />;
+    case "style":
+      return canUseLocalStyle(auth) ? <StyleCompanionScreen key={auth.subject} /> : <CaptureScreen />;
     default:
       return <CaptureScreen />;
   }
