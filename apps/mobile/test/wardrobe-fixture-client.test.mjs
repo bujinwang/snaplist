@@ -267,3 +267,16 @@ test("aggregate revisions account for all export rows and known removed IDs", as
   assert.deepEqual(await h.client.exportWardrobe(),fail("invalid"));
   assert.ok((await h.client.exportWardrobe()).ok);
 });
+
+test("sample request sends only the preset and revision and checks the exact receipt", async () => {
+  const receipt = { wardrobeRevision: 1, item: { ...item, name: "Generated blue tee" } };
+  const h = harness([row(201, receipt)]);
+  assert.deepEqual(await h.client.createSampleTop(0), { ok: true, value: receipt });
+  assert.deepEqual(JSON.parse(h.calls[0][1].body), { sample: "blue-tee", expectedWardrobeRevision: 0 });
+  assert.deepEqual(await h.client.createSampleTop(0), fail("conflict"));
+  assert.equal(h.calls.length, 1);
+  const bad = harness([row(201, { ...receipt, item })]);
+  assert.deepEqual(await bad.client.createSampleTop(0), fail("reload_required"));
+  assert.deepEqual(await bad.client.createSampleTop(0), fail("reload_required"));
+  assert.equal(bad.calls.length, 1);
+});

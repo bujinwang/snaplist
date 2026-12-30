@@ -141,7 +141,7 @@ export function FixtureScreen({ client, isScopeCurrent }: {
     <View style={styles.hero}>
       <Text style={styles.kicker}>SNAPLIST · DISPOSABLE HTTP FIXTURE</Text>
       <Text style={styles.heroTitle}>Fictional wardrobe workspace</Text>
-      <Text style={styles.heroNote}>Isolated browser test only. Generated sample controls, no real personal records, seller import, live account, photos, notifications, checkout or external provider. SQLite fixture storage exists only for this test run.</Text>
+      <Text style={styles.heroNote}>Isolated browser test only. Generated sample controls, no real personal records, seller import, live account, real photos, notifications, checkout or external provider. SQLite fixture storage exists only for this test run.</Text>
     </View>
     <Action title="Load current fictional workspace" disabled={busy} onPress={() => { void run(); }} />
     <Text accessibilityLiveRegion="polite" style={styles.feedback}>{feedback}</Text>
@@ -157,6 +157,10 @@ export function FixtureScreen({ client, isScopeCurrent }: {
       <Section title={`${wardrobe.length} saved fixture pieces · ${wardrobe.filter((item) => item.available).length} available`}>
         <Text style={styles.hint}>Server wardrobe revision: {snapshot.wardrobe.wardrobeRevision}</Text>
         <Text style={styles.hint}>Create one generated record at a time. The server allocates item IDs; browser reload restores only records actually stored in its scoped fixture.</Text>
+        <Action title="Create blue tee with private generated PNG"
+          disabled={busy || wardrobe.some((owned) => owned.category === "top")}
+          onPress={() => { void run(() => client.createSampleTop(snapshot.wardrobe.wardrobeRevision)); }} />
+        <Text style={styles.hint}>The image stays on the local fixture server. Editing or deleting the tee clears it.</Text>
         <View style={styles.row}>{sampleItems.map((item) => <Action key={item.name} title={`Create ${item.name}`}
           disabled={busy || wardrobe.some((owned) => owned.category === item.category)}
           onPress={() => { void run(() => client.createItem(item, snapshot.wardrobe.wardrobeRevision)); }} />)}</View>

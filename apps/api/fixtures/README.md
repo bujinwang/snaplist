@@ -106,6 +106,7 @@ No seller records or sensitive profile fields are accepted.
 | --- | --- | --- |
 | GET /wardrobe | none | 200 wardrobeRevision, items |
 | POST /wardrobe | item, expectedWardrobeRevision | 201 wardrobeRevision, item |
+| POST /wardrobe | sample (exactly `"blue-tee"`), expectedWardrobeRevision | 201 wardrobeRevision, item (metadata only) |
 | GET /wardrobe/{id} | none | 200 item with id/revision |
 | PUT /wardrobe/{id} | item, expectedWardrobeRevision, expectedItemRevision | 200 wardrobeRevision, item |
 | DELETE /wardrobe/{id} | expectedWardrobeRevision, expectedItemRevision | 200 wardrobeRevision, deleted id/revision |

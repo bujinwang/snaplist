@@ -18,6 +18,7 @@ export type FixtureResult<T> = { ok: true; value: T } | { ok: false; reason: Fix
 export interface WardrobeFixtureClient {
   listWardrobe(): Promise<FixtureResult<FixtureWardrobe>>;
   getItem(id: string): Promise<FixtureResult<FixtureItem>>;
+  createSampleTop(expectedWardrobeRevision: number): Promise<FixtureResult<FixtureItemMutation>>;
   createItem(item: FixtureItemInput, expectedWardrobeRevision: number): Promise<FixtureResult<FixtureItemMutation>>;
   updateItem(id: string, item: FixtureItemInput, expectedWardrobeRevision: number, expectedItemRevision: number): Promise<FixtureResult<FixtureItemMutation>>;
   deleteItem(id: string, expectedWardrobeRevision: number, expectedItemRevision: number): Promise<FixtureResult<FixtureDeletion>>;
@@ -252,23 +253,30 @@ export function createWardrobeFixtureClient(opts: FixtureClientOptions): Wardrob
   }
   const invalid = <T>(): Promise<FixtureResult<T>> => Promise.resolve(fail("invalid"));
   const conflict = <T>(): Promise<FixtureResult<T>> => Promise.resolve(fail("conflict"));
+  function create(payload: FixtureItemInput, expected: number, sample: boolean): Promise<FixtureResult<FixtureItemMutation>> {
+    if (!itemPayload(payload) || !rev(expected)) return invalid();
+    if (expected < wardrobeRevision) return conflict();
+    const wanted = JSON.parse(JSON.stringify(payload)) as FixtureItemInput;
+    const body = sample ? { sample: "blue-tee", expectedWardrobeRevision: expected }
+      : { item: wanted, expectedWardrobeRevision: expected };
+    return request("POST", "/wardrobe", body, 201,
+      (v): v is FixtureItemMutation => {
+        const r = rec(v, ["wardrobeRevision", "item"]);
+        return !!r && rev(r.wardrobeRevision) && nextRev(r.wardrobeRevision, expected)
+          && r.wardrobeRevision >= wardrobeRevision && item(r.item) && r.item.revision === 1
+          && !items.has(r.item.id) && !tombstones.has(r.item.id) && samePayload(r.item, wanted);
+        }, v => rememberWardrobe({ wardrobeRevision: v.wardrobeRevision, items: [v.item] }));
+  }
   return {
     listWardrobe: () => request("GET", "/wardrobe", undefined, 200,
       (v): v is FixtureWardrobe => wardrobe(v) && acceptWardrobe(v), rememberFullWardrobe),
     getItem: id => !isId(id) ? invalid() : request("GET", "/wardrobe/" + id, undefined, 200,
       (v): v is FixtureItem => item(v) && v.id === id && acceptItem(v), rememberItem),
-    createItem: (payload, expected) => {
-      if (!itemPayload(payload) || !rev(expected)) return invalid();
-      if (expected < wardrobeRevision) return conflict();
-      const wanted = JSON.parse(JSON.stringify(payload)) as FixtureItemInput;
-      return request("POST", "/wardrobe", { item: wanted, expectedWardrobeRevision: expected }, 201,
-        (v): v is FixtureItemMutation => {
-          const r = rec(v, ["wardrobeRevision", "item"]);
-          return !!r && rev(r.wardrobeRevision) && nextRev(r.wardrobeRevision, expected)
-            && r.wardrobeRevision >= wardrobeRevision && item(r.item) && r.item.revision === 1
-            && !items.has(r.item.id) && !tombstones.has(r.item.id) && samePayload(r.item, wanted);
-        }, v => rememberWardrobe({ wardrobeRevision: v.wardrobeRevision, items: [v.item] }));
-    },
+    createItem: (payload, expected) => create(payload, expected, false),
+    createSampleTop: expected => create({
+      name: "Generated blue tee", category: "top", color: "blue", warmth: 1,
+      styles: ["casual"], occasions: ["work"], available: true,
+    }, expected, true),
     updateItem: (id, payload, expected, expectedItem) => {
       if (!isId(id) || !itemPayload(payload) || !rev(expected) || !rev(expectedItem, 1) || expectedItem > expected) return invalid();
       if (expected < wardrobeRevision || expectedItem < priorRevision(id)) return conflict();
