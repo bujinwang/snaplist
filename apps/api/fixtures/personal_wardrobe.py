@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+import struct
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -53,6 +55,8 @@ CREATE TABLE personal_items (
   revision INTEGER NOT NULL
     CHECK(typeof(revision)='integer' AND revision BETWEEN 1 AND {MAX_REVISION}),
   deleted INTEGER NOT NULL CHECK(typeof(deleted)='integer' AND deleted IN (0,1)),
+  generated_png BLOB CHECK(generated_png IS NULL OR
+    (deleted=0 AND typeof(generated_png)='blob' AND length(generated_png) BETWEEN 1 AND 8192)),
   payload TEXT CHECK(payload IS NULL OR typeof(payload)='text'),
   CHECK((deleted=0 AND payload IS NOT NULL) OR (deleted=1 AND payload IS NULL))
 );
@@ -76,6 +80,35 @@ CREATE TRIGGER profile_owner_immutable BEFORE UPDATE OF owner_id ON personal_pro
 WHEN NEW.owner_id IS NOT OLD.owner_id
 BEGIN SELECT RAISE(ABORT, 'Fixture profile owner is immutable'); END;
 """
+
+
+def _generated_top_png() -> bytes:
+    """64x64 RGB shirt on a neutral background. No uploads or embedded metadata."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    pixels = bytearray()
+    for y in range(64):
+        pixels.append(0)  # PNG scanline filter: none
+        for x in range(64):
+            dx = abs(2 * x - 63)
+            torso = 10 <= y < 56 and dx < 32
+            sleeves = 10 <= y < 26 and dx < min(54, 32 + 3 * (y - 10))
+            neckline = dx**2 + 4 * (y - 10) ** 2 < 144
+            if (torso or sleeves) and not neckline:
+                pixels.extend((32, 90 + x, 185))
+            else:
+                pixels.extend((248, 246, 240))
+    header = struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(pixels))
+        + chunk(b"IEND", b"")
+    )
 
 
 class WardrobeFixtureError(Exception):
@@ -392,7 +425,9 @@ class PersonalWardrobeFixture:
 
     def _list_items(self, db: sqlite3.Connection, owner: str) -> list[dict]:
         rows = db.execute(
-            "SELECT * FROM personal_items WHERE owner_id=? AND deleted=0 ORDER BY item_id", (owner,)
+            "SELECT item_id,revision,payload FROM personal_items "
+            "WHERE owner_id=? AND deleted=0 ORDER BY item_id",
+            (owner,),
         )
         return [self._item_view(row) for row in rows]
 
@@ -416,6 +451,42 @@ class PersonalWardrobeFixture:
     def create_item(
         self, caller: FixtureCaller, value: dict, expected_wardrobe_revision: int
     ) -> dict:
+        return self._create_item(caller, value, expected_wardrobe_revision, generated=False)
+
+    def create_sample_top(self, caller: FixtureCaller, expected_wardrobe_revision: int) -> dict:
+        """Explicit local-only action. Neither file bytes nor a source path are accepted."""
+        value = {
+            "name": "Generated blue tee",
+            "category": "top",
+            "color": "blue",
+            "warmth": 1,
+            "styles": ["casual"],
+            "occasions": ["work"],
+            "available": True,
+        }
+        return self._create_item(caller, value, expected_wardrobe_revision, generated=True)
+
+    def read_sample_png(
+        self, caller: FixtureCaller, item_id: UUID, *, expected_item_revision: int
+    ) -> bytes:
+        def operation(db: sqlite3.Connection) -> bytes:
+            owner = self._owner(db, caller)
+            row = self._active_row(db, owner["owner_id"], item_id)
+            if row["generated_png"] is None:
+                raise FixtureNotFound("Fixture item not found.")
+            self._check_revision(row["revision"], expected_item_revision, 1)
+            return row["generated_png"]
+
+        return self._transaction(operation)
+
+    def _create_item(
+        self,
+        caller: FixtureCaller,
+        value: dict,
+        expected_wardrobe_revision: int,
+        *,
+        generated: bool,
+    ) -> dict:
         def operation(db: sqlite3.Connection) -> dict:
             owner = self._owner(db, caller)
             self._check_revision(owner["wardrobe_revision"], expected_wardrobe_revision)
@@ -432,9 +503,15 @@ class PersonalWardrobeFixture:
             # is rejected by the PK, not turned into an UPDATE or another owner's record.
             try:
                 db.execute(
-                    "INSERT INTO personal_items(item_id,owner_id,revision,deleted,payload) "
-                    "VALUES (?,?,1,0,?)",
-                    (str(item_id), owner["owner_id"], payload),
+                    "INSERT INTO personal_items(item_id,owner_id,revision,deleted,payload,"
+                    "generated_png) "
+                    "VALUES (?,?,1,0,?,?)",
+                    (
+                        str(item_id),
+                        owner["owner_id"],
+                        payload,
+                        _generated_top_png() if generated else None,
+                    ),
                 )
             except sqlite3.IntegrityError as exc:
                 raise FixtureConflict("Fixture item ID cannot be reused.") from exc
@@ -463,7 +540,7 @@ class PersonalWardrobeFixture:
             self._item_view(row)  # Refuse an unexpected malformed stored record.
             payload = _encode(_item(value))
             db.execute(
-                "UPDATE personal_items SET payload=?,revision=revision+1 "
+                "UPDATE personal_items SET payload=?,generated_png=NULL,revision=revision+1 "
                 "WHERE owner_id=? AND item_id=? AND deleted=0",
                 (payload, owner["owner_id"], row["item_id"]),
             )
@@ -492,7 +569,8 @@ class PersonalWardrobeFixture:
             self._check_revision(row["revision"], expected_item_revision, 1)
             self._item_view(row)
             db.execute(
-                "UPDATE personal_items SET deleted=1,payload=NULL,revision=revision+1 "
+                "UPDATE personal_items SET deleted=1,payload=NULL,generated_png=NULL,"
+                "revision=revision+1 "
                 "WHERE owner_id=? AND item_id=? AND deleted=0",
                 (owner["owner_id"], row["item_id"]),
             )
