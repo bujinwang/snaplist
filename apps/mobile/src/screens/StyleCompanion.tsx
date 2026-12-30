@@ -9,6 +9,7 @@ import {
 } from "react-native";
 import { recommendOutfits, recommendShoppingGaps } from "../style/engine";
 import type { Category, Outfit, OutfitContext, ShoppingGap, StyleProfile, WardrobeItem } from "../style/types";
+import { previewCatalogMatches, type CatalogCriteria, type CatalogFixture } from "../style/catalogMatch";
 import { createStyleReference, upsertStyleReference, removeStyleReference, previewStyleReference,
   type StyleReference, type ReferenceTrait } from "../style/inspiration";
 import { planTravelOutfits, type TravelEvent } from "../style/travelPlan";
@@ -93,6 +94,45 @@ function fictionalWardrobe(): WardrobeItem[] {
     example("sample-scarf", "Cream scarf", "accessory", "cream", 2, ["layered"]),
   ];
 }
+/** Deliberately fictional, dated sample records, scoped to the explicitly loaded
+ * sample wardrobe IDs. Duplicate IDs and unavailable-owned metadata are test
+ * controls; never expose a fake example as a real seller or stocking claim. */
+function fictionalCatalog(): CatalogFixture[] {
+  const coat: CatalogFixture = {
+    id: "fixture-tan-layer", name: "Fictional tan rain layer",
+    source: { kind: "synthetic_fixture", label: "Generated sample records", observedOn: "2027-01-01" },
+    category: "outerwear", color: "tan", styles: ["waterproof", "classic"], occasions: ["casual", "dinner"],
+    warmth: 2, brand: "Fictional studio A", sizes: ["m", "l"], regions: ["ca"],
+    currency: "CAD", priceCents: 4999, compatibleOwnedItemIds: ["sample-knit"],
+  };
+  return [
+    coat,
+    { ...coat, id: "fixture-green-layer", name: "Fictional olive travel layer", color: "olive",
+      styles: ["waterproof", "minimal"], brand: "Fictional studio B", sizes: ["s", "m"], regions: ["ca", "us"], priceCents: 6550 },
+    { ...coat, id: "fixture-owned-copy", name: "Fictional owned-metadata duplicate",
+      color: "navy", styles: ["waterproof", "layered"], priceCents: 100 },
+    { ...coat, id: "fixture-ambiguous", name: "Fictional ambiguous duplicate A", priceCents: 200 },
+    { ...coat, id: "fixture-ambiguous", name: "Fictional ambiguous duplicate B", priceCents: 200, color: "cream" },
+    { ...coat, id: "fixture-stale", name: "Fictional stale layer", priceCents: 300,
+      source: { ...coat.source, observedOn: "2026-11-01" } },
+    { ...coat, id: "fixture-future", name: "Fictional future layer", priceCents: 300,
+      source: { ...coat.source, observedOn: "2027-02-15" } },
+    { ...coat, id: "fixture-shoes", name: "Fictional brown rain shoes", category: "shoes", color: "brown",
+      styles: ["rain-ready", "classic"], warmth: 2, priceCents: 2995 },
+  ];
+}
+type CatalogInput = { size: string; region: string; brands: string; requiredStyles: string; desiredStyles: string };
+const BLANK_CATALOG: CatalogInput = { size: "", region: "", brands: "", requiredStyles: "", desiredStyles: "" };
+function catalogCriteria(input: CatalogInput): CatalogCriteria {
+  const list = (value: string) => value.split(",").map((part) => part.trim()).filter(Boolean);
+  return {
+    ...(input.size.trim() ? { size: input.size.trim() } : {}),
+    ...(input.region.trim() ? { region: input.region.trim() } : {}),
+    brands: list(input.brands), requiredStyles: list(input.requiredStyles), desiredStyles: list(input.desiredStyles),
+  };
+}
+function exampleCad(cents: number): string { return `CAD ${(cents / 100).toFixed(2)}`; }
+
 function tags(value: string): string[] {
   return [...new Set(value.split(",").map((part) => part.trim().toLowerCase()).filter(Boolean))].slice(0, 16);
 }
@@ -240,6 +280,9 @@ function validManualDay(day: string): boolean {
 }
 
 export function StyleCompanionScreen(): JSX.Element {
+  const [catalogEnabled, setCatalogEnabled] = useState(false);
+  const [catalogAsOf, setCatalogAsOf] = useState("");
+  const [catalogInput, setCatalogInput] = useState<CatalogInput>({ ...BLANK_CATALOG });
   const [references, setReferences] = useState<StyleReference[]>([]);
   const [referenceInput, setReference] = useState<ReferenceInput>({ ...BLANK_REFERENCE });
   const [referenceEditing, setReferenceEditing] = useState<string | null>(null);
@@ -294,6 +337,9 @@ export function StyleCompanionScreen(): JSX.Element {
   const gaps: ShoppingGap[] = useMemo(() => context && profile
     ? recommendShoppingGaps(wardrobe, profile, context) : [], [wardrobe, profile, context]);
   const itemById = useMemo(() => new Map(wardrobe.map((item) => [item.id, item])), [wardrobe]);
+  const catalogPreview = useMemo(() => sampleMode && catalogEnabled && context && profile
+    ? previewCatalogMatches(fictionalCatalog(), catalogCriteria(catalogInput), catalogAsOf, wardrobe, profile, context) : null,
+    [sampleMode, catalogEnabled, context, profile, catalogInput, catalogAsOf, wardrobe]);
   const referenceDraft = referenceFromInput(referenceEditing ?? "candidate", referenceInput);
   const selectedReference = references.find((entry) => entry.id === selectedReferenceId);
   const inspiration = useMemo(() => selectedReference && context && profile
@@ -315,6 +361,9 @@ export function StyleCompanionScreen(): JSX.Element {
   function invalidateStyleInputs(): void { invalidateReview(); invalidateWear(); }
   function reset(sample: boolean): void {
     invalidateStyleInputs();
+    setCatalogEnabled(false);
+    setCatalogAsOf("");
+    setCatalogInput({ ...BLANK_CATALOG });
     setReferences([]);
     setReference({ ...BLANK_REFERENCE, categories: [] });
     setReferenceEditing(null);
@@ -485,6 +534,10 @@ export function StyleCompanionScreen(): JSX.Element {
     invalidateReview();
     setSchedule(result.preference);
     setFeedback(`Exact review period ${expectedDueOn} ${decision} for this session only.`);
+  }
+  function changeCatalog<K extends keyof CatalogInput>(key: K, value: CatalogInput[K]): void {
+    setCatalogInput((old) => ({ ...old, [key]: value }));
+    setFeedback("");
   }
   function changeReference<K extends keyof ReferenceInput>(key: K, value: ReferenceInput[K]): void {
     setReference((old) => ({ ...old, [key]: value }));
@@ -826,6 +879,53 @@ export function StyleCompanionScreen(): JSX.Element {
             ? "No purchase guidance for these conditions. Verify actual protective clothing and weather."
             : ready ? "No justified gap was found with your current inputs." : "Enter today’s context and profile budget first."}</Text>
         </Section> : gaps.map((gap, index) => gapCard(gap, `immediate-${gap.category}-${index}`))}
+        <Section title="Fictional catalog examples">
+          <Text style={styles.hint}>Separate, optional sample demonstration of how a future catalog might match current wardrobe gaps. These are entirely generated test metadata, not retailer products, prices, stock, sizes in stock or links. No checkout or purchase. Use fictional criteria only.</Text>
+          {!sampleMode ? <Text style={styles.body}>Available only in the explicitly loaded fictional sample closet. No mock offers are matched against manual closets.</Text> : <>
+            <Action title={catalogEnabled ? "Disable fictional catalog examples" : "Enable fictional catalog examples"}
+              selected={catalogEnabled} onPress={() => {
+                setCatalogEnabled((old) => !old);
+                setCatalogAsOf("");
+                setCatalogInput({ ...BLANK_CATALOG });
+                setFeedback("");
+              }} />
+            {catalogEnabled ? <>
+              <Text style={styles.hint}>The sample catalog uses fixed fictional observation dates. Enter a test review day (e.g. 2027-01-08); records older than 30 days or dated in the future are excluded. This is not real-time product freshness.</Text>
+              <Field label="Catalog as-of day (YYYY-MM-DD)" value={catalogAsOf} change={setCatalogAsOf} placeholder="2027-01-08" maxLength={10} />
+              <Field label="Optional example size" value={catalogInput.size} change={(value) => changeCatalog("size", value)} placeholder="m" maxLength={80} />
+              <Field label="Optional example region" value={catalogInput.region} change={(value) => changeCatalog("region", value)} placeholder="ca" maxLength={80} />
+              <Field label="Optional fictional brands (comma-separated)" value={catalogInput.brands} change={(value) => changeCatalog("brands", value)} placeholder="Fictional studio A" maxLength={240} />
+              <Field label="Required example styles (comma-separated)" value={catalogInput.requiredStyles} change={(value) => changeCatalog("requiredStyles", value)} placeholder="waterproof" maxLength={240} />
+              <Field label="Desired example styles (comma-separated)" value={catalogInput.desiredStyles} change={(value) => changeCatalog("desiredStyles", value)} placeholder="classic" maxLength={240} />
+              <Text style={styles.hint}>Blank means no restriction. Required styles are exact filters; desired styles rank examples. The supplied size and region are fictional labels, not inferred location or fit.</Text>
+              {!context || !profile ? <Text style={styles.warning}>Complete supported Today context and a valid My Style budget first. No examples for extreme weather.</Text>
+                : catalogPreview?.status === "invalid" ? <Text style={styles.warning}>{catalogPreview.reason === "date" ? "Enter a valid explicit catalog as-of day." : `Invalid ${catalogPreview.reason} metadata; check the entered fields and remove duplicate or placeholder criteria.`}</Text>
+                : catalogPreview?.status === "unsupported" ? <Text style={styles.warning}>Extreme conditions not supported; verify actual protective clothing and weather.</Text>
+                : catalogPreview ? <>
+                  <Text style={styles.body}>{catalogPreview.staleCount} old · {catalogPreview.futureCount} future-dated fictional records excluded</Text>
+                  {catalogPreview.status === "no_match" ? <Text style={styles.hint}>{catalogPreview.reason === "no_validated_gap_or_budget"
+                    ? "No validated current category gap or budget for catalog examples."
+                    : "No eligible fictional example under the current gap, freshness, budget, duplicate and filter checks."}</Text>
+                    : <>
+                      <Text style={styles.body}>Combined example amount: {exampleCad(catalogPreview.totalExampleCents)} (not a cart or quote)</Text>
+                      {catalogPreview.matches.map((match) => <View key={match.candidate.id} style={styles.catalogCard}>
+                        <View style={styles.swatchRow}><Swatch color={match.candidate.color} /><Text style={styles.itemTitle}>{match.candidate.name}</Text></View>
+                        <Text style={styles.lookCategory}>{CATEGORY_LABEL[match.gapCategory]} · {match.candidate.color}</Text>
+                        <Text style={styles.reasonLead}>Example amount: {exampleCad(match.candidate.priceCents)}</Text>
+                        <Text style={styles.hint}>Gap ceiling: {exampleCad(match.gapCapCents)} · not a verified price or stock</Text>
+                        <Text style={styles.body}>Example brand: {match.candidate.brand}</Text>
+                        <Text style={styles.hint}>Fictional observed day: {match.candidate.source.observedOn} · {match.candidate.source.label}</Text>
+                        <Text style={styles.hint}>Example size labels: {match.candidate.sizes.join(", ")} · region labels: {match.candidate.regions.join(", ")}</Text>
+                        <Text style={styles.hint}>Example style tags: {match.candidate.styles.join(", ")} · desired matches: {match.matchedDesiredStyles.join(", ") || "none"}</Text>
+                        <Text style={styles.label}>Fixture-declared owned candidates (verify pairing)</Text>
+                        {match.compatibleOwnedItemIds.map((id) => <Text key={id} style={styles.body}>{itemById.get(id)?.name ?? "Unavailable item"}</Text>)}
+                        <Text style={styles.hint}>Not an owned wardrobe item. Cannot be added to a look or purchased here.</Text>
+                      </View>)}
+                    </>}
+                </> : null}
+            </> : null}
+          </>}
+        </Section>
         <Section title="Optional foreground shopping review">
           <Text style={styles.hint}>Opt in to a manual weekly or monthly review. Dates are supplied by you; no actual notifications, timer, location access, purchases or background work.</Text>
           <Text style={styles.body}>Active review cadence: {schedule.cadence}</Text>
@@ -900,6 +1000,7 @@ const styles = StyleSheet.create({
   available: { color: "#276349", fontWeight: "600", fontSize: 12 },
   wardrobeItem: { borderTopColor: "#E2E5DB", borderTopWidth: 1, paddingVertical: 10, gap: 7 },
   itemTitle: { color: "#193E36", fontSize: 15, fontWeight: "700", flexShrink: 1 },
+  catalogCard: { backgroundColor: "#F5F4EE", borderRadius: 10, borderColor: "#DCDDD5", borderWidth: 1, padding: 12, gap: 6 },
   board: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   boardTile: { flexBasis: "30%", flexGrow: 1, minWidth: 88, backgroundColor: "#F5F4EE", padding: 8, borderRadius: 10, gap: 4 },
   boardColor: { height: 44, borderRadius: 7, borderWidth: 1, borderColor: "#A8B2A5", justifyContent: "center", alignItems: "center" },

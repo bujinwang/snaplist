@@ -155,3 +155,19 @@ Travel and reference state reset with the local closet. Neither sends alerts, ac
 calendars or clocks, imports media, looks up creators or cultures, purchases products
 or books travel. Actual local browser acceptance is separate from native-device and
 real-user release evidence; identity, consent and persistence gates still apply.
+
+### Optional fictional catalog evidence
+
+Shop Smarter has a separate, off-by-default sample-only catalog panel. Explicitly
+load the fictional closet and enable examples; manually enter an as-of date and
+optional fictional size/region/brand/required or desired style criteria. The pure
+example matcher recomputes current category gaps and budget, verifies exact owned
+candidate IDs, filters duplicate IDs/owned metadata and excludes observations more
+than 30 days old or future-dated relative to the supplied date. The panel shows
+whole-cent example amounts and provenance, not verified products, actual size or
+stock availability, fit, current prices, price quotes, retail links or a cart.
+No examples are inserted into the owned wardrobe or used as outfit pieces. Manual
+closets cannot enable this panel; disabling/resetting clears its criteria and date.
+The existing on-demand category gaps and optional foreground cadence remain
+independent. Real catalog providers, rights, suitability, pricing/stock accuracy,
+commerce and scheduled delivery still require separate reviewed release gates.

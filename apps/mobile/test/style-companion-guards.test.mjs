@@ -95,3 +95,13 @@ test("discover uses explicit session-only references, resets the library and ret
   assert.match(style, /no identity, public fashion facts, endorsement or media are inferred/);
   assert.match(style, /Color swatches are approximate labels, not garment photos/);
 });
+
+test("fictional catalog remains explicit sample-only and recomputes gaps without mutating wardrobe", () => {
+  assert.match(style, /const \[catalogEnabled, setCatalogEnabled\] = useState\(false\)/);
+  assert.match(style, /sampleMode && catalogEnabled && context && profile/);
+  assert.match(style, /previewCatalogMatches\(fictionalCatalog\(\), catalogCriteria\(catalogInput\), catalogAsOf, wardrobe, profile, context\)/);
+  assert.match(style, /setCatalogEnabled\(false\)/);
+  assert.match(style, /No mock offers are matched against manual closets/);
+  assert.match(style, /Cannot be added to a look or purchased here/);
+  assert.match(style, /not a verified price or stock/);
+});
