@@ -193,3 +193,36 @@ online access controls, encryption, process recovery or multi-client security.
 python -m pytest --confcutdir=apps/api/fixtures apps/api/fixtures -o addopts='' -q
 cd apps/mobile && node --test test/wardrobe-fixture-client.test.mjs
 ```
+
+## Generated garment image smoke test
+
+From the project root with the pinned test dependencies, run
+`python -m pytest --confcutdir=apps/api/fixtures apps/api/fixtures -k generated_png`.
+No environment variables, credentials, network listener or external store are required.
+For a local round trip in the same Python process:
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID
+from apps.api.fixtures.personal_wardrobe import PersonalWardrobeFixture
+
+with TemporaryDirectory() as root, PersonalWardrobeFixture.create(Path(root)) as repo:
+    account = repo.create_owner()
+    receipt = repo.create_sample_top(account, 0)
+    item = receipt["item"]
+    png = repo.read_sample_png(account, UUID(item["id"]), expected_item_revision=item["revision"])
+    assert png.startswith(b"\x89PNG")
+```
+
+This opt-in Python fixture generates one fixed blue shirt illustration (64×64 RGB PNG,
+8 KiB cap) and stores it in the same transaction and row as the new item. No uploads,
+paths, seller assets, URLs or device photo permissions. Manual creation remains image-free.
+The existing metadata export, browser relay and mobile contract never include image bytes.
+Read each sample separately with a current synthetic session and matching item revision.
+Any item edit or deletion clears its image atomically. Rotation rejects the old session
+but preserves access for the new session. Previously returned bytes cannot be recalled.
+
+This exercises local authorization and logical deletion only. It does not verify hosted
+account identity, physical erasure, signed links or real photo handling. Keep the
+Postgres candidate unmounted and use only disposable synthetic accounts.
